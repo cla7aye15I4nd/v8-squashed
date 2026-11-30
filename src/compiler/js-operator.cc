@@ -1032,9 +1032,9 @@ const Operator* JSOperatorBuilder::StoreInArrayLiteral(
   FeedbackParameter parameters(feedback);
   return zone()->New<Operator1<FeedbackParameter>>(  // --
       IrOpcode::kJSStoreInArrayLiteral,
-      Operator::kNoThrow,       // opcode
+      Operator::kNoProperties,  // opcode
       "JSStoreInArrayLiteral",  // name
-      kArity, 1, 1, 0, 1, 1,    // counts
+      kArity, 1, 1, 0, 1, 2,    // counts
       parameters);              // parameter
 }
 
@@ -1104,7 +1104,7 @@ const Operator* JSOperatorBuilder::CallRuntime(
 
 const Operator* JSOperatorBuilder::CallRuntime(
     const Runtime::Function* f, size_t arity, Operator::Properties properties) {
-  CallRuntimeParameters parameters(f->function_id, arity);
+  CallRuntimeParameters parameters(f->function_id(), arity);
   DCHECK(f->nargs == -1 || f->nargs == static_cast<int>(parameters.arity()));
   return zone()->New<Operator1<CallRuntimeParameters>>(  // --
       IrOpcode::kJSCallRuntime, properties,              // opcode

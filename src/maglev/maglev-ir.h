@@ -948,6 +948,12 @@ enum class ValueRepresentation : uint8_t {
   kNone,
 };
 
+inline constexpr bool IsIntegerRepresentation(ValueRepresentation repr) {
+  return repr == ValueRepresentation::kInt32 ||
+         repr == ValueRepresentation::kUint32 ||
+         repr == ValueRepresentation::kIntPtr;
+}
+
 inline constexpr bool IsDoubleRepresentation(ValueRepresentation repr) {
   return repr == ValueRepresentation::kFloat64 ||
          repr == ValueRepresentation::kHoleyFloat64;
@@ -5849,6 +5855,9 @@ class VirtualObject : public FixedInputValueNodeT<0, VirtualObject> {
     return header_size() + body_fields * body_field_size();
   }
 
+  // Unwraps aliases only; post-graph-building passes (e.g.
+  // TurbolevEscapeAnalysis::AddUsesToInputs and serialization) require the
+  // exact slot node including conversions.
   ValueNode* get_by_index(uint32_t i) const {
     SBXCHECK_LT(i, slot_count());
     return slots_[i] ? slots_[i]->UnwrapAliases() : nullptr;
@@ -5856,7 +5865,8 @@ class VirtualObject : public FixedInputValueNodeT<0, VirtualObject> {
 
   ValueNode* get(uint32_t offset) const {
     uint32_t slot_index = object_layout_->SlotAtOffset(offset);
-    return get_by_index(slot_index);
+    ValueNode* value = get_by_index(slot_index);
+    return value ? value->Unwrap() : nullptr;
   }
 
   void set(uint32_t offset, ValueNode* value) {

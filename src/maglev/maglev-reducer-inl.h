@@ -610,6 +610,7 @@ ReduceResult MaglevReducer<BaseT>::BuildLoadTaggedField(
   if constexpr (ReducerBaseWithAllocationTracking<BaseT>) {
     if (std::optional<ValueNode*> val =
             base_->TryBuildLoadTaggedFieldFromAllocation(object, offset)) {
+      DCHECK(!(*val)->is_conversion());
       return *val;
     }
   }
@@ -2346,6 +2347,10 @@ template <typename BaseT>
 template <typename MapContainer>
 MaybeReduceResult MaglevReducer<BaseT>::TryFoldCheckConstantMaps(
     ValueNode* object, const MapContainer& maps) {
+  NodeType object_type = GetType(object);
+  if (IsEmptyNodeType(object_type)) {
+    return BuildAbort(AbortReason::kUnreachable);
+  }
   // For constants with stable maps that match one of the desired maps, we
   // don't need to emit a map check, and can use the dependency -- we
   // can't do this for unstable maps because the constant could migrate
@@ -2355,7 +2360,7 @@ MaybeReduceResult MaglevReducer<BaseT>::TryFoldCheckConstantMaps(
     return TryFoldCheckConstantMaps(constant->map(broker()), maps);
   }
 
-  if (NodeTypeIs(GetType(object), NodeType::kNumber)) {
+  if (NodeTypeIs(object_type, NodeType::kNumber)) {
     compiler::MapRef heap_number_map =
         MakeRef(broker(), local_isolate()->factory()->heap_number_map());
     return TryFoldCheckConstantMaps(heap_number_map, maps);
@@ -4999,12 +5004,9 @@ MaybeReduceResult MaglevReducer<BaseT>::DoTryReduceMathRound(
   }
   ValueNode* arg = args[0];
   auto arg_repr = arg->value_representation();
-  if (arg_repr == ValueRepresentation::kInt32 ||
-      arg_repr == ValueRepresentation::kUint32 ||
-      arg_repr == ValueRepresentation::kIntPtr) {
+  if (IsIntegerRepresentation(arg_repr) || CheckType(arg, NodeType::kSmi)) {
     return arg;
   }
-  if (CheckType(arg, NodeType::kSmi)) return arg;
   if (!IsSupported(CpuOperation::kFloat64Round)) {
     return {};
   }
@@ -5042,8 +5044,13 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceMathTrunc(
   if (args.count() < 1) {
     return GetRootConstant(RootIndex::kNanValue);
   }
+  ValueNode* arg = args[0];
+  if (IsIntegerRepresentation(arg->value_representation()) ||
+      CheckType(arg, NodeType::kSmi)) {
+    return arg;
+  }
 
-  if (!CanSpeculateCall() && args[0]->is_tagged()) {
+  if (!CanSpeculateCall() && arg->is_tagged()) {
     return {};
   }
 
@@ -5052,8 +5059,8 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceMathTrunc(
   }
 
   ValueNode* value;
-  GET_VALUE_OR_ABORT(
-      value, GetFloat64ForToNumber(args[0], NodeType::kNumberOrOddball));
+  GET_VALUE_OR_ABORT(value,
+                     GetFloat64ForToNumber(arg, NodeType::kNumberOrOddball));
   return AddNewNode<Float64Round>({value}, Float64Round::Kind::kTrunc);
 }
 

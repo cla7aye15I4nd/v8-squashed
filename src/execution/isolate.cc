@@ -7746,6 +7746,10 @@ void Isolate::SetReleaseCppHeapCallback(
 
 void Isolate::RunReleaseCppHeapCallback(std::unique_ptr<v8::CppHeap> cpp_heap) {
   if (release_cpp_heap_callback_) {
+    // Collect the objects that only this isolate kept alive, so that their
+    // finalizers never run with a different isolate attached. This must happen
+    // before the token is invalidated, as finalizers check it.
+    CppHeap::From(cpp_heap.get())->CollectGarbageOnReleaseForTesting();
     // Invalidate the isolate alive token, as the CppHeap will continue to exist
     // after the isolate is destroyed.
     CppHeap::From(cpp_heap.get())->invalidate_isolate_alive_token();
@@ -8066,9 +8070,8 @@ void Isolate::DetachGlobal(DirectHandle<NativeContext> env) {
   if (v8_flags.track_detached_contexts) AddDetachedContext(env);
   DCHECK(global_proxy->IsDetached());
   env->set_microtask_queue(this, nullptr);
-  // Invalidate the EnqueueMicrotask cache if it references this context.
   if (current_microtask_native_context() == *env) {
-    set_current_microtask_native_context(Smi::zero());
+    ClearCurrentMicrotaskQueueCache();
   }
   // Set security token back to default (unique) state making sure that only
   // accesses from the same native context are allowed.
@@ -8077,6 +8080,23 @@ void Isolate::DetachGlobal(DirectHandle<NativeContext> env) {
   // for the rewired global proxy from the detached context.
   JSObject::InvalidatePrototypeValidityCell(env->global_object());
 }
+
+#ifdef VERIFY_HEAP
+void Isolate::VerifyCurrentMicrotaskQueueCache() {
+  Tagged<Object> context = isolate_data_.current_microtask_native_context_;
+  MicrotaskQueue* queue = isolate_data_.current_microtask_queue_;
+  if (queue == nullptr) {
+    CHECK_EQ(context, Smi::zero());
+    return;
+  }
+#ifdef V8_ENABLE_SANDBOX
+  // The cached context is an in-sandbox value that may have been corrupted.
+  if (v8_flags.sandbox_testing || v8_flags.sandbox_fuzzing) return;
+#endif  // V8_ENABLE_SANDBOX
+  CHECK(IsNativeContext(context));
+  CHECK_EQ(Cast<NativeContext>(context)->microtask_queue(this), queue);
+}
+#endif  // VERIFY_HEAP
 
 void Isolate::SetIsLoading(bool is_loading) {
   if (is_loading) {

@@ -1848,6 +1848,8 @@ filegroup(
         "src/execution/frames-inl.h",
         "src/execution/futex-emulation.cc",
         "src/execution/futex-emulation.h",
+        "src/execution/hole-fuzzing.cc",
+        "src/execution/hole-fuzzing.h",
         "src/execution/interrupts-scope.cc",
         "src/execution/interrupts-scope.h",
         "src/execution/isolate.cc",
@@ -2476,6 +2478,7 @@ filegroup(
         "src/objects/shared-function-info.cc",
         "src/objects/shared-function-info.h",
         "src/objects/shared-function-info-inl.h",
+        "src/objects/simd-search.cc",
         "src/objects/simd.cc",
         "src/objects/simd.h",
         "src/objects/slots.h",
@@ -5038,6 +5041,11 @@ v8_library(
         ":icu/v8_base_without_compiler_files",
     ] + select({
         ":is_v8_use_metagen": [":icu/run_metagen"],
+        "//conditions:default": [],
+    }),
+    local_defines = select({
+        # Match third_party/highway/BUILD.gn: disable SVE targets on arm64.
+        "@v8//bazel/config:is_arm64": ["HWY_BROKEN_TARGETS=HWY_ALL_SVE"],
         "//conditions:default": [],
     }),
     noicu_deps = [

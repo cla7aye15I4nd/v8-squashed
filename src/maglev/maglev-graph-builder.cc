@@ -4579,17 +4579,14 @@ MaybeReduceResult MaglevGraphBuilder::TryBuildPropertyLoad(
           string, BuildLoadTaggedField(lookup_start_object,
                                        offsetof(JSPrimitiveWrapper, value_),
                                        NodeType::kString));
-      return AddNewNodeNoInputConversion<StringLength>({string});
+      return AddNewNode<StringLength>({string});
     }
     case compiler::PropertyAccessInfo::kTypedArrayLength: {
       CHECK(!IsRabGsabTypedArrayElementsKind(access_info.elements_kind()));
       if (receiver != lookup_start_object) {
-        // We're accessing the TypedArray length via a prototype (a TypedArray
-        // object in the prototype chain, objects below it not having a "length"
-        // property, reading via super.length). That will throw a TypeError.
-        // This should never occur in any realistic code, so we can deopt here
-        // instead of implementing special handling for it.
-        return reducer_.EmitUnconditionalDeopt(DeoptimizeReason::kWrongMap);
+        // The getter uses the receiver, which may itself be a TypedArray.
+        // The access info only describes the lookup-start object.
+        return {};
       }
       if (!broker()->dependencies()->DependOnArrayBufferDetachingProtector()) {
         RETURN_IF_ABORT(AddNewNode<CheckTypedArrayValid>(
@@ -4885,8 +4882,9 @@ MaybeReduceResult MaglevGraphBuilder::TryBuildHomomorphicNamedAccess(
   if (is_double) {
     RETURN_IF_ABORT(BuildCheckInstanceType(result, NodeType::kHeapNumber,
                                            HEAP_NUMBER_TYPE, HEAP_NUMBER_TYPE));
-    result = AddNewNodeNoInputConversion<LoadFloat64>(
-        {result}, static_cast<int>(offsetof(HeapNumber, value_)));
+    GET_VALUE_OR_ABORT(
+        result, AddNewNode<LoadFloat64>(
+                    {result}, static_cast<int>(offsetof(HeapNumber, value_))));
   }
   return result;
 }
@@ -6465,8 +6463,8 @@ MaybeReduceResult MaglevGraphBuilder::TryBuildLoadNamedProperty(
     compiler::FeedbackSource& feedback_source,
     GenericAccessFunc&& build_generic_access) {
   const compiler::ProcessedFeedback& processed_feedback =
-      broker()->GetFeedbackForPropertyAccess(
-          feedback_source, compiler::AccessMode::kLoad, name, true);
+      broker()->GetFeedbackForPropertyAccess(feedback_source,
+                                             compiler::AccessMode::kLoad, name);
   switch (processed_feedback.kind()) {
     case compiler::ProcessedFeedback::kInsufficient:
       return reducer_.EmitUnconditionalDeopt(
@@ -11791,7 +11789,7 @@ MaglevGraphBuilder::TryExtractArgumentsFromElements(
                 el = GetRootConstant(RootIndex::kUndefinedValue);
               }
             }
-            return el->Unwrap();
+            return el;
           });
     }
     if (elements->map()->IsFixedDoubleArrayMap()) {
@@ -11812,7 +11810,7 @@ MaglevGraphBuilder::TryExtractArgumentsFromElements(
             } else if (el->is_holey_float64()) {
               return {};
             }
-            return el->Unwrap();
+            return el;
           });
     }
     return {};
@@ -16215,7 +16213,7 @@ MaybeReduceResult MaglevGraphBuilder::TryReduceArrayIteratorForOfNext(
   const compiler::ProcessedFeedback& iterated_feedback =
       broker()->GetFeedbackForPropertyAccess(iterated_object_feedback,
                                              compiler::AccessMode::kLoad,
-                                             broker()->iterator_symbol(), true);
+                                             broker()->iterator_symbol());
   if (iterated_feedback.kind() != compiler::ProcessedFeedback::kNamedAccess) {
     return {};
   }

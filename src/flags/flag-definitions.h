@@ -350,6 +350,7 @@ DEFINE_IMPLICATION(run_as_security_poc, disallow_unsafe_flags)
 // LINT.IfChange(FuzzingImplications)
 DEFINE_IMPLICATION(sandbox_trap_fuzzing, sandbox_fuzzing)
 DEFINE_IMPLICATION(sandbox_fuzzing, fuzzing)
+DEFINE_IMPLICATION(hole_fuzzing, fuzzing)
 DEFINE_IMPLICATION(allow_natives_for_differential_fuzzing, fuzzing)
 DEFINE_IMPLICATION(fuzzing, disallow_unsafe_flags)
 // LINT.ThenChange(/src/d8/d8.cc:FuzzingImplications)
@@ -2091,6 +2092,7 @@ DEFINE_NEG_NEG_IMPLICATION(liftoff, wasm_dynamic_tiering)
 DEFINE_BOOL(wasm_sync_tier_up, false, "run Wasm tier up jobs synchronously")
 DEFINE_INT(wasm_tiering_budget, 13'000'000,
            "budget for dynamic tiering (rough approximation of bytes executed")
+DEFINE_MIN_VALUE_IMPLICATION(wasm_tiering_budget, 1)
 DEFINE_SMI(wasm_wrapper_tiering_budget, wasm::kGenericWrapperBudget,
            "budget for wrapper tierup (number of calls until tier-up)")
 DEFINE_MIN_VALUE_IMPLICATION(wasm_wrapper_tiering_budget, 1)
@@ -2645,6 +2647,8 @@ DEFINE_IMPLICATION(cppgc_young_generation, minor_ms)
 // optimization.
 DEFINE_NEG_IMPLICATION(cppgc_young_generation, reclaim_unmodified_wrappers)
 DEFINE_BOOL(optimize_gc_for_battery, false, "optimize GC for battery")
+DEFINE_BOOL(cppgc_decommit_free_memory, false,
+            "decommit free memory on cppgc pages during memory reducing GCs")
 #if defined(V8_ATOMIC_OBJECT_FIELD_WRITES)
 DEFINE_BOOL(concurrent_marking, true, "use concurrent marking")
 #else
@@ -3692,10 +3696,12 @@ DEFINE_BOOL(
 
 DEFINE_BOOL(
     hole_fuzzing, false,
-    "Fuzzers use this flag to turn DCHECKs into NOPs  and CHECK failures into "
-    "silent exits. This is useful if we want to find memory corruption "
-    "primitives with a leaked hole, where the engine is already in a weird "
-    "state")
+    "Enable hole fuzzing mode (Linux only; implies --fuzzing), for finding "
+    "memory corruption primitives with a leaked hole (see %LeakHole), where "
+    "the engine is already in a weird state. DCHECK failures are ignored; "
+    "CHECK failures, traps, and accesses to unmapped hole payloads become "
+    "non-zero exits instead of crashes.")
+DEFINE_IMPLICATION(hole_fuzzing, unmap_holes)
 
 //
 // Sandbox-related flags.
