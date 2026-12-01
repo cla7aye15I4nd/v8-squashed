@@ -2221,12 +2221,14 @@ void ClearStubCaches(Isolate* isolate) {
   isolate->load_stub_cache()->Clear();
   isolate->store_stub_cache()->Clear();
   isolate->define_own_stub_cache()->Clear();
+  isolate->prototype_has_cache()->Clear();
 
   if (isolate->is_shared_space_isolate()) {
     isolate->global_safepoint()->IterateClientIsolates([](Isolate* client) {
       client->load_stub_cache()->Clear();
       client->store_stub_cache()->Clear();
       client->define_own_stub_cache()->Clear();
+      client->prototype_has_cache()->Clear();
     });
   }
 }
@@ -2361,11 +2363,6 @@ void Heap::PerformGarbageCollection(GarbageCollector collector,
   tracer()->StopInSafepoint(atomic_pause_end_time);
 
   ResumeConcurrentThreadsInClients(std::move(paused_clients));
-
-  // After every full GC the old generation allocation limit should be
-  // configured.
-  DCHECK_IMPLIES(!IsYoungGenerationCollector(collector),
-                 !limits()->using_initial_limit());
 }
 
 void Heap::PerformHeapVerification() {
@@ -3122,7 +3119,7 @@ Tagged<FixedArrayBase> Heap::LeftTrimFixedArray(Tagged<FixedArrayBase> object,
   static_assert(offsetof(FixedArrayBase, length_) == kTaggedSize);
   static_assert(sizeof(FixedArrayBase) == 2 * kTaggedSize);
 
-  const uint32_t len = object->ulength().value();
+  const uint32_t len = object->length().value();
   DCHECK_LE(elements_to_trim, len);
 
   // Calculate location of new array start.
@@ -4790,7 +4787,7 @@ size_t Heap::HeapSizeToSemiSpaceRatio(uint64_t physical_memory) {
 }
 
 void Heap::ConfigureHeap(const v8::ResourceConstraints& constraints,
-                         v8::CppHeap& cpp_heap) {
+                         std::unique_ptr<v8::CppHeap> cpp_heap) {
   CHECK(!configured_);
   physical_memory_ = constraints.physical_memory_size_in_bytes();
 
@@ -4926,50 +4923,52 @@ void Heap::ConfigureHeap(const v8::ResourceConstraints& constraints,
     max_old_generation_size =
         RoundDown<NormalPage::kPageSize>(max_old_generation_size);
 
-    // Initialize initial_old_generation_size.
-    const std::optional<size_t> configured_initial_old_generation_size =
-        [&]() -> std::optional<size_t> {
-      if (v8_flags.initial_old_space_size > 0) {
-        return static_cast<size_t>(v8_flags.initial_old_space_size) * MB;
-      }
-      if (v8_flags.initial_heap_size > 0) {
-        size_t initial_heap_size =
-            static_cast<size_t>(v8_flags.initial_heap_size) * MB;
-        size_t young_generation_size =
-            YoungGenerationSizeFromSemiSpaceSize(initial_semispace_size_);
-        return initial_heap_size > young_generation_size
-                   ? initial_heap_size - young_generation_size
-                   : 0;
-      }
-      return std::nullopt;
-    }();
+    const auto clamp_and_align = [max_old_generation_size](size_t size) {
+      size = std::max(size, MinOldGenerationSize());
+      size = std::min(size, max_old_generation_size / 2);
+      return RoundDown<NormalPage::kPageSize>(size);
+    };
 
-    size_t initial_old_generation_size;
-    if (configured_initial_old_generation_size.has_value()) {
-      initial_old_generation_size = *configured_initial_old_generation_size;
-    } else if (v8_flags.preconfigured_old_space_size > 0) {
-      initial_old_generation_size =
-          static_cast<size_t>(v8_flags.preconfigured_old_space_size) * MB;
-    } else if (constraints.initial_old_generation_size_in_bytes() > 0) {
+    // Initialize min_old_generation_size.
+    size_t min_old_generation_size = 0;
+    if (v8_flags.min_old_space_size > 0) {
+      min_old_generation_size = clamp_and_align(
+          static_cast<size_t>(v8_flags.min_old_space_size) * MB);
+    }
+
+    // Initialize initial_old_generation_size.
+    constexpr size_t kDefaultInitialOldGenerationSize = 32 * MB;
+    size_t initial_old_generation_size = kDefaultInitialOldGenerationSize;
+    if (constraints.initial_old_generation_size_in_bytes() > 0) {
       initial_old_generation_size =
           constraints.initial_old_generation_size_in_bytes();
-    } else {
-      constexpr size_t kDefaultInitialOldGenerationSize = 32 * MB;
-      initial_old_generation_size = kDefaultInitialOldGenerationSize;
     }
+    if (v8_flags.initial_old_space_size > 0) {
+      initial_old_generation_size =
+          static_cast<size_t>(v8_flags.initial_old_space_size) * MB;
+    } else if (v8_flags.initial_heap_size > 0) {
+      size_t initial_heap_size =
+          static_cast<size_t>(v8_flags.initial_heap_size) * MB;
+      size_t young_generation_size =
+          YoungGenerationSizeFromSemiSpaceSize(initial_semispace_size_);
+      initial_old_generation_size =
+          initial_heap_size > young_generation_size
+              ? initial_heap_size - young_generation_size
+              : 0;
+    }
+    initial_old_generation_size = clamp_and_align(initial_old_generation_size);
     initial_old_generation_size =
-        std::max(initial_old_generation_size, MinOldGenerationSize());
-    initial_old_generation_size =
-        std::min(initial_old_generation_size, max_old_generation_size / 2);
-    initial_old_generation_size =
-        RoundDown<NormalPage::kPageSize>(initial_old_generation_size);
+        std::max(initial_old_generation_size, min_old_generation_size);
+
+    DCHECK_LE(min_old_generation_size, initial_old_generation_size);
+    DCHECK_LE(initial_old_generation_size, max_old_generation_size);
 
     limits_.reset(new HeapLimits(this, constraints, max_old_generation_size,
                                  initial_old_generation_size));
-    if (configured_initial_old_generation_size.has_value()) {
-      // If the initial old generation size is explicitly configured via flags,
-      // then allow V8 to skip full GCs below that threshold.
-      limits()->SetMinimumSizes(initial_old_generation_size,
+    if (min_old_generation_size > 0) {
+      // If the minimum old generation size is explicitly configured via
+      // --min-old-space-size, allow V8 to skip full GCs below that threshold.
+      limits()->SetMinimumSizes(min_old_generation_size,
                                 constraints.physical_memory_size_in_bytes());
     }
   }
@@ -4983,9 +4982,13 @@ void Heap::ConfigureHeap(const v8::ResourceConstraints& constraints,
 
   heap_profiler_ = std::make_unique<HeapProfiler>(this);
 
-  AttachCppHeap(&cpp_heap);
-  owning_cpp_heap_.reset(CppHeap::From(&cpp_heap));
-  auto stack_start_marker = CppHeap::From(&cpp_heap)->stack_start_marker();
+  if (!cpp_heap) {
+    cpp_heap = v8::CppHeap::Create(i::V8::GetCurrentPlatform(),
+                                   CppHeapCreateParams{{}});
+  }
+  AttachCppHeap(cpp_heap.get());
+  owning_cpp_heap_.reset(CppHeap::From(cpp_heap.release()));
+  auto stack_start_marker = owning_cpp_heap_->stack_start_marker();
   if (stack_start_marker) {
     stack_start_marker_ = stack_start_marker->stack_start();
   }
@@ -5019,11 +5022,7 @@ void Heap::GetFromRingBuffer(char* buffer) {
 
 void Heap::ConfigureHeapDefault() {
   v8::ResourceConstraints constraints;
-  v8::CppHeap* cpp_heap =
-      v8::CppHeap::Create(i::V8::GetCurrentPlatform(), CppHeapCreateParams{{}})
-          .release();
-
-  ConfigureHeap(constraints, *cpp_heap);
+  ConfigureHeap(constraints, nullptr);
 }
 
 namespace {
@@ -5135,14 +5134,14 @@ consteval std::array<char, kCrashKeyPrefixLen + N> BuildCrashKeyName(
 }
 }  // anonymous namespace
 
+// static
 void Heap::ReportStatsAsCrashKeys(const HeapStats& heap_stats) {
-  if (!isolate()->HasCrashKeyStringCallbacks()) {
+  if (!V8::HasCrashKeyCallbacks()) {
     return;
   }
 
-  Isolate* isolate = this->isolate();
   auto add_crash_key = absl::Overload(
-      [isolate](const char* name, const ByteSize& value) {
+      [](const char* name, const ByteSize& value) {
         constexpr size_t kBufferSize = 32;
         char buffer[kBufferSize];
         const size_t bytes = value.value();
@@ -5156,34 +5155,32 @@ void Heap::ReportStatsAsCrashKeys(const HeapStats& heap_stats) {
         } else {
           len = std::snprintf(buffer, kBufferSize, "%zuB", bytes);
         }
-        isolate->AddCrashKeyString(name, CrashKeySize::Size32,
-                                   std::string_view(buffer, len));
+        V8::AddCrashKey(name, CrashKeySize::Size32,
+                        std::string_view(buffer, len));
       },
-      [isolate](const char* name, const size_t& value) {
+      [](const char* name, const size_t& value) {
         constexpr size_t kBufferSize = 32;
         char buffer[kBufferSize];
         size_t len = std::snprintf(buffer, kBufferSize, "%zu", value);
-        isolate->AddCrashKeyString(name, CrashKeySize::Size32,
-                                   std::string_view(buffer, len));
+        V8::AddCrashKey(name, CrashKeySize::Size32,
+                        std::string_view(buffer, len));
       },
-      [isolate](const char* name, const HexAddress& value) {
+      [](const char* name, const HexAddress& value) {
         constexpr size_t kBufferSize = 32;
         char buffer[kBufferSize];
         size_t len = std::snprintf(buffer, kBufferSize, "0x%zx", *value);
-        isolate->AddCrashKeyString(name, CrashKeySize::Size32,
-                                   std::string_view(buffer, len));
+        V8::AddCrashKey(name, CrashKeySize::Size32,
+                        std::string_view(buffer, len));
       },
-      [isolate](const char* name, const TraceRingBuffer& value) {
+      [](const char* name, const TraceRingBuffer& value) {
         std::string_view value_view(value, std::strlen(value));
-        isolate->AddCrashKeyString(name, CrashKeySize::Size1024, value_view);
+        V8::AddCrashKey(name, CrashKeySize::Size1024, value_view);
       },
-      [isolate](const char* name, bool value) {
-        isolate->AddCrashKeyString(name, CrashKeySize::Size32,
-                                   value ? "true" : "false");
+      [](const char* name, bool value) {
+        V8::AddCrashKey(name, CrashKeySize::Size32, value ? "true" : "false");
       },
-      [isolate](const char* name,
-                base::BoundedPageAllocator::AllocationStatus value) {
-        isolate->AddCrashKeyString(name, CrashKeySize::Size64, ToString(value));
+      [](const char* name, base::BoundedPageAllocator::AllocationStatus value) {
+        V8::AddCrashKey(name, CrashKeySize::Size64, ToString(value));
       },
       []<typename T>(const char*, const T&) {
         static_assert(std::is_void_v<T>);
@@ -5622,8 +5619,7 @@ Heap::IncrementalMarkingLimitReached() {
 
   if (old_generation_space_available > new_space_target_capacity &&
       (global_memory_available > new_space_target_capacity)) {
-    if (gc_count_ == kInitialGCEpoch && limits()->using_initial_limit() &&
-        !v8_flags.memory_reducer_limit_based) {
+    if (gc_count_ == kInitialGCEpoch && !v8_flags.memory_reducer_limit_based) {
       // At this point the embedder memory is above the activation
       // threshold. No GC happened so far and it's thus unlikely to get a
       // configured heap any time soon. Start a memory reducer in this case
@@ -7519,20 +7515,18 @@ void Heap::FinishSweepingIfOutOfWork(CompleteSweepingReason reason) {
     DCHECK_IMPLIES(!delay_sweeper_tasks_for_testing_,
                    !sweeper()->HasUnsweptPagesForMajorSweeping());
     EnsureSweepingCompleted(SweepingForcedFinalizationMode::kV8Only, reason);
-    if (!limits()->using_initial_limit()) {
-      // Ensure that we don't update limits when starting incremental marking.
-      // Shrinking limits there could lead to finalizing incremental marking
-      // prematurely.
-      DCHECK_NE(reason, CompleteSweepingReason::kStartMajorMarking);
-      DCHECK_NE(reason, CompleteSweepingReason::kMajorGC);
-      // Make sure we don't increase heap limits here.
-      HeapLimitBounds bounds = limits()->AtMostCurrentLimits();
-      // But don't go below the soft limits for starting incremental marking.
-      const size_t new_space_capacity = NewSpaceCapacity();
-      bounds.AtLeast(OldGenerationConsumedBytes() + new_space_capacity,
-                     GlobalConsumedBytes() + new_space_capacity);
-      limits()->UpdateAllocationLimits(CurrentHeapGrowingMode(), bounds);
-    }
+    // Ensure that we don't update limits when starting incremental marking.
+    // Shrinking limits there could lead to finalizing incremental marking
+    // prematurely.
+    DCHECK_NE(reason, CompleteSweepingReason::kStartMajorMarking);
+    DCHECK_NE(reason, CompleteSweepingReason::kMajorGC);
+    // Make sure we don't increase heap limits here.
+    HeapLimitBounds bounds = limits()->AtMostCurrentLimits();
+    // But don't go below the soft limits for starting incremental marking.
+    const size_t new_space_capacity = NewSpaceCapacity();
+    bounds.AtLeast(OldGenerationConsumedBytes() + new_space_capacity,
+                   GlobalConsumedBytes() + new_space_capacity);
+    limits()->UpdateAllocationLimits(CurrentHeapGrowingMode(), bounds);
   }
   // Ensure that sweeping is also completed for the C++ managed heap if it's
   // out of work.

@@ -17,8 +17,10 @@
 #include "experimental/redline/generators/members.h"
 #include "experimental/redline/generators/shapes_generators.h"
 #include "experimental/redline/generators/typing_generators.h"
+#include "experimental/redline/generators/v8_wasm_generator.h"
 #include "experimental/redline/generators/values_generators.h"
 #include "experimental/redline/generators/wasm_module.h"
+#include "experimental/redline/wasm/v8_random_module.h"
 
 namespace redline {
 
@@ -460,12 +462,7 @@ GEN(WasmModule) {
   WasmModule m = RandomWasmModule(r);
 
   // Build `Uint8Array` with the WebAssembly module bytes.
-  std::vector<Expression*> byte_exprs;
-  byte_exprs.reserve(m.bytes.size());
-  for (uint8_t b : m.bytes) {
-    byte_exprs.push_back(mk::Num(t, b));
-  }
-  Expression* arr = mk::Array(t, std::move(byte_exprs));
+  Expression* arr = mk::WasmBytes(t, std::move(m.bytes));
   Expression* typed_arr = mk::New(t, mk::Id(t, "Uint8Array"), {arr});
 
   std::string_view bytes_name = ctx.builder.FreshName("bytes");
@@ -7166,6 +7163,10 @@ std::unique_ptr<GeneratorSet> GeneratorSet::CreateDefault() {
   add("WasmModule",
       "WebAssembly module from building blocks, instantiated and called", 0,
       kNoRequirement, GenWasmModule);
+  if (wasm::HasV8RandomModuleGenerator()) {
+    add("V8WasmModule", "WebAssembly module from V8's random module generator",
+        0, kNoRequirement, GenV8WasmModule);
+  }
   add("Iteration", "Array.from / [...x] / Object.keys", 1, kNoRequirement,
       GenIteration);
   add("DiscoveredApi", "new X()/X.m()/ns.f() for builtins the target reported",

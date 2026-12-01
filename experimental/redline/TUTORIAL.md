@@ -40,7 +40,8 @@ Contents:
 5. [Try the components](#5-try-the-components)
 6. [Presets and configuration layers](#6-presets-and-configuration-layers)
 7. [Fuzz your area](#7-fuzz-your-area)
-8. [Next steps](#8-next-steps)
+8. [Fuzz WebAssembly](#8-fuzz-webassembly)
+9. [Next steps](#9-next-steps)
 
 ## 1. Build the fuzzing d8
 
@@ -87,13 +88,14 @@ Redline is a normal V8 executable. It needs no coverage instrumentation.
 Build it in its own output directory:
 
 ```shell
-gn gen out/redline --args='is_debug=false target_cpu="x64" use_allocator_shim=false use_remoteexec=true'
+gn gen out/redline --args='is_debug=false target_cpu="x64" use_allocator_shim=false v8_build_redline=true use_remoteexec=true'
 autoninja -C out/redline redline
 ```
 
 If you do not have remote build execution, remove `use_remoteexec=true` from the arguments.
 `use_allocator_shim=false` keeps the system `malloc`.
 With the allocator shim, all worker threads of Redline share one PartitionAlloc lock and lose CPU time to it.
+`v8_build_redline=true` adds the `redline` target to the build. Without it, GN does not define the target.
 
 Keep the binary in `out/redline`.
 Redline looks for its presets and its test data in `experimental/redline`, two directories above its binary.
@@ -681,6 +683,7 @@ out/redline/redline fuzz --d8=out/fuzzbuild/d8 --config=/tmp/redline-tutorial/ty
 ```
 
 `--import-all` keeps all programs that run successfully, also the programs without new edges.
+`--import-timeout-ms=N` (`import_timeout_ms` in JSON) sets a higher timeout for seed import, while fuzz runs keep `--timeout-ms`.
 
 ### 7.8 Reproduce and minimize a crash
 
@@ -792,7 +795,7 @@ repro_rate_note: the bar is 5 of 5
   If the value is `no`, the `.js` file has the original program, and the report says `minimized: no`.
   But `signatures.txt` counts the crash as minimized, because its `.repro.js` file has the minimized script.
 - `repro_flags` gives the d8 flags of the `run:` line: the flags of the target that the crash needs.
-  `--single-threaded`, `--random-seed` and `--stress-runs` stay if the target has them.
+  `--single-threaded`, `--random-seed`, `--stress-runs` and `--fuzzing` stay if the target has them.
   Redline finds them with fresh plain d8 processes (`crash_flag_runs`, `crash_flag_processes` and `crash_flag_budget_sec` set the search).
   For an amplified crash, the search uses the test of the amplified crash instead of `crash_flag_runs`.
   If the script does not crash in plain d8 processes with all flags, `repro_flags` has all flags, and `repro_flags_note` tells why.
@@ -927,7 +930,42 @@ out/redline/redline fuzz --d8=out/fuzzbuild/d8 --preset=typedarray --jobs=4 --ou
 A preset is the second layer. Thus, a `--config` file and the flags can still change it.
 If you want to share your preset with other V8 developers, read [CONTRIBUTE.md](CONTRIBUTE.md) before you upload it.
 
-## 8. Next steps
+## 8. Fuzz WebAssembly
+
+### 8.1 Generate WebAssembly modules
+
+Generate sample programs from `WasmModule` or `V8WasmModule`:
+
+```shell
+mkdir -p /tmp/wasm-tutorial
+out/redline/redline mutate --generate --generator=WasmModule --n=3 --seed=1 --out-dir=/tmp/wasm-tutorial
+```
+
+### 8.3 Run WebAssembly mutators
+
+Test WebAssembly mutators directly on generated programs:
+
+```shell
+out/redline/redline mutate --mutator=WasmInsert,WasmModuleEdit,WasmJsDrive \
+  --n=1 --run --d8=out/fuzzbuild/d8 \
+  --timeout-ms=500 /tmp/wasm-tutorial/*.js
+```
+
+Enable optional `WasmJsDrive` modes and tune probabilities with `--tunable`:
+
+```shell
+out/redline/redline mutate --mutator=WasmJsDrive \
+  --tunable=mutators.WasmJsDrive.js_inline_weight=1,mutators.WasmJsDrive.exceptions_stacks_weight=1 \
+  --n=2 --seed=1 --print /tmp/wasm-tutorial/WasmModule-0-0.js
+```
+
+List all WebAssembly tunables:
+
+```shell
+out/redline/redline fuzz --help-tunables | grep -E 'Wasm|wasm'
+```
+
+## 9. Next steps
 
 - [CONTRIBUTE.md](CONTRIBUTE.md): add your own generator, mutator or reducer, if your area needs code that no component writes.
 - [DESIGN.md](DESIGN.md): the architecture of Redline, the stages of a session and the strategies.

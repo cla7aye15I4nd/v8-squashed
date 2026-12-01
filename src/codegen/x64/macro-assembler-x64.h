@@ -104,7 +104,11 @@ class V8_EXPORT_PRIVATE MacroAssembler
   V8_ASM_PUSH void Push(V8_REG_IN Register src);
   V8_ASM_PUSH void Push(Operand src);
   V8_ASM_PUSH void Push(Immediate value);
-  V8_ASM_PUSH V8_REG_CLOBBERS(kScratchRegister) void Push(Tagged<Smi> smi);
+  // Only needs kScratchRegister if the tagged value doesn't fit in 32 bits.
+  V8_ASM_PUSH
+  V8_REG_CLOBBERS_IF(smi > 2147483647, kScratchRegister)
+  V8_REG_CLOBBERS_IF(smi < -2147483648, kScratchRegister)
+  void Push(Tagged<Smi> smi);
   V8_ASM_PUSH void Push(Tagged<TaggedIndex> index) {
     Push(Immediate(static_cast<uint32_t>(index.ptr())));
   }
@@ -418,7 +422,7 @@ class V8_EXPORT_PRIVATE MacroAssembler
 
   // This can be used in testing to ensure we never rely on what is in the
   // unused smi bits.
-  void ClobberDecompressedSmiBits(V8_REG_INOUT Register smi);
+  void ClobberDecompressedSmiBits(V8_REG_VALUE_PRESERVING Register smi);
 
   // Abort execution if argument is a smi, enabled via --debug-code.
   void AssertNotSmi(V8_REG_IN Register object) NOOP_UNLESS_DEBUG_CODE;
@@ -529,7 +533,10 @@ class V8_EXPORT_PRIVATE MacroAssembler
       movq(dst, Immediate64(x));
     }
   }
-  V8_REG_CLOBBERS(kScratchRegister) void Move(Operand dst, intptr_t x);
+  // Only needs kScratchRegister if {x} doesn't fit in 32 bits.
+  V8_REG_CLOBBERS_IF(x > 2147483647, kScratchRegister)
+  V8_REG_CLOBBERS_IF(x < -2147483648, kScratchRegister)
+  void Move(Operand dst, intptr_t x);
   void Move(V8_REG_OUT Register dst, Tagged<Smi> source);
 
   V8_REG_CLOBBERS(kScratchRegister)
@@ -1232,8 +1239,10 @@ class V8_EXPORT_PRIVATE MacroAssembler
 
   // Allocates an EXIT/BUILTIN_EXIT/API_CALLBACK_EXIT frame with given number
   // of slots in non-GCed area.
+  V8_ASM_ENTER_EXIT_FRAME
   void EnterExitFrame(int extra_slots, StackFrame::Type frame_type);
-  V8_REG_CLOBBERS(rsi, rbp, kScratchRegister) void LeaveExitFrame();
+  V8_ASM_LEAVE_EXIT_FRAME V8_REG_CLOBBERS(
+      rsi, rbp, kScratchRegister) void LeaveExitFrame();
 
   // ---------------------------------------------------------------------------
   // JavaScript invokes
@@ -1441,14 +1450,17 @@ class V8_EXPORT_PRIVATE MacroAssembler
                                                 int num_arguments);
 
   // Convenience function: Same as above, but takes the fid instead.
-  V8_REG_CLOBBERS_CALLER_SAVED void CallRuntime(Runtime::FunctionId fid) {
+  V8_REG_CLOBBERS_CALLER_SAVED
+  V8_ASM_NO_FALLTHROUGH_IF(fid, Runtime::IsNonReturning)
+  void CallRuntime(Runtime::FunctionId fid) {
     const Runtime::Function* function = Runtime::FunctionForId(fid);
     CallRuntime(function, function->nargs);
   }
 
   // Convenience function: Same as above, but takes the fid instead.
-  V8_REG_CLOBBERS_CALLER_SAVED void CallRuntime(Runtime::FunctionId fid,
-                                                int num_arguments) {
+  V8_REG_CLOBBERS_CALLER_SAVED
+  V8_ASM_NO_FALLTHROUGH_IF(fid, Runtime::IsNonReturning)
+  void CallRuntime(Runtime::FunctionId fid, int num_arguments) {
     CallRuntime(Runtime::FunctionForId(fid), num_arguments);
   }
 

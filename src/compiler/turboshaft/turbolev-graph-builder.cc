@@ -4141,8 +4141,7 @@ class GraphBuildingNodeProcessor {
   }
   maglev::ProcessResult Process(maglev::CheckpointedJump* node,
                                 const maglev::ProcessingState& state) {
-    BuildJump(node->target());
-    return maglev::ProcessResult::kContinue;
+    UNREACHABLE();
   }
 
   maglev::ProcessResult Process(maglev::JumpLoop* node,
@@ -4160,6 +4159,14 @@ class GraphBuildingNodeProcessor {
     V<Word32> bool_res =
         ConvertCompare<Word32>(node->LeftInput(), node->RightInput(),
                                node->operation(), Sign::kSigned);
+    SetMap(node, ConvertWord32ToJSBool(bool_res));
+    return maglev::ProcessResult::kContinue;
+  }
+  maglev::ProcessResult Process(maglev::Uint32Compare* node,
+                                const maglev::ProcessingState& state) {
+    V<Word32> bool_res =
+        ConvertCompare<Word32>(node->LeftInput(), node->RightInput(),
+                               node->operation(), Sign::kUnsigned);
     SetMap(node, ConvertWord32ToJSBool(bool_res));
     return maglev::ProcessResult::kContinue;
   }
@@ -4752,6 +4759,20 @@ class GraphBuildingNodeProcessor {
                                 const maglev::ProcessingState& state) {
     SetMap(node, __ Int32MulOverflownBits(Map(node->LeftInput()),
                                           Map(node->RightInput())));
+    return maglev::ProcessResult::kContinue;
+  }
+  maglev::ProcessResult Process(maglev::Int32Min* node,
+                                const maglev::ProcessingState& state) {
+    V<Word32> lhs = Map(node->LeftInput());
+    V<Word32> rhs = Map(node->RightInput());
+    SetMap(node, __ Word32Select(__ Int32LessThan(rhs, lhs), rhs, lhs));
+    return maglev::ProcessResult::kContinue;
+  }
+  maglev::ProcessResult Process(maglev::Int32Max* node,
+                                const maglev::ProcessingState& state) {
+    V<Word32> lhs = Map(node->LeftInput());
+    V<Word32> rhs = Map(node->RightInput());
+    SetMap(node, __ Word32Select(__ Int32LessThan(lhs, rhs), rhs, lhs));
     return maglev::ProcessResult::kContinue;
   }
   maglev::ProcessResult Process(maglev::Float64SpeculateSafeAdd* node,

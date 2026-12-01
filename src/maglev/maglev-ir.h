@@ -150,6 +150,8 @@ class ExceptionHandlerInfo;
   V(Int32Multiply)                             \
   V(Int32MultiplyOverflownBits)                \
   V(Int32Divide)                               \
+  V(Int32Max)                                  \
+  V(Int32Min)                                  \
   V(Int32Increment)                            \
   V(Int32Decrement)                            \
   V(Int32AddWithOverflow)                      \
@@ -424,6 +426,7 @@ class ExceptionHandlerInfo;
   CONSTANT_VALUE_NODE_LIST(V)                 \
   CONVERSION_NODE_LIST(V)                     \
   INT32_OPERATIONS_NODE_LIST(V)               \
+  V(Uint32Compare)                            \
   FLOAT64_OPERATIONS_NODE_LIST(V)             \
   SMI_OPERATIONS_NODE_LIST(V)                 \
   GENERIC_OPERATIONS_NODE_LIST(V)             \
@@ -655,6 +658,8 @@ constexpr bool IsCommutativeNode(Opcode opcode) {
     case Opcode::kInt32BitwiseAnd:
     case Opcode::kInt32BitwiseOr:
     case Opcode::kInt32BitwiseXor:
+    case Opcode::kInt32Max:
+    case Opcode::kInt32Min:
     case Opcode::kInt32Multiply:
     case Opcode::kInt32MultiplyOverflownBits:
     case Opcode::kInt32MultiplyWithOverflow:
@@ -3500,6 +3505,28 @@ class Int32MultiplyOverflownBits
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
 };
 
+class Int32Min : public FixedInputValueNodeT<2, Int32Min> {
+ public:
+  explicit Int32Min(uint64_t bitfield) : Base(bitfield) {}
+
+  static constexpr OpProperties kProperties = OpProperties::Int32();
+  DECLARE_BINOP(Int32, Int32)
+
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+};
+
+class Int32Max : public FixedInputValueNodeT<2, Int32Max> {
+ public:
+  explicit Int32Max(uint64_t bitfield) : Base(bitfield) {}
+
+  static constexpr OpProperties kProperties = OpProperties::Int32();
+  DECLARE_BINOP(Int32, Int32)
+
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+};
+
 class Int32BitwiseNot : public FixedInputValueNodeT<1, Int32BitwiseNot> {
  public:
   explicit Int32BitwiseNot(uint64_t bitfield) : Base(bitfield) {}
@@ -3568,6 +3595,27 @@ class Int32Compare : public FixedInputValueNodeT<2, Int32Compare> {
       : Base(OperationBitField::update(bitfield, operation)) {}
 
   DECLARE_BINOP(Int32, Int32)
+
+  constexpr Operation operation() const {
+    return OperationBitField::decode(bitfield());
+  }
+
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+
+  auto options() const { return std::tuple{operation()}; }
+  NodeType type() const { return NodeType::kBoolean; }
+
+ private:
+  using OperationBitField = NextBitField<Operation, kOperationBits>;
+};
+
+class Uint32Compare : public FixedInputValueNodeT<2, Uint32Compare> {
+ public:
+  explicit Uint32Compare(uint64_t bitfield, Operation operation)
+      : Base(OperationBitField::update(bitfield, operation)) {}
+
+  DECLARE_BINOP(Uint32, Uint32)
 
   constexpr Operation operation() const {
     return OperationBitField::decode(bitfield());
@@ -4444,6 +4492,7 @@ class CheckedNumberOrOddballToFloat64
                                            NodeType assumed_input_type)
       : Base(bitfield), assumed_input_type_(assumed_input_type) {
     DCHECK(NodeTypeIs(assumed_input_type, NodeType::kNumberOrOddball));
+    DCHECK(NodeTypeIs(NodeType::kNumber, assumed_input_type));
     // CheckedNumberToFloat64 should be used instead for kNumber.
     DCHECK(!NodeTypeIs(assumed_input_type, NodeType::kNumber));
   }
@@ -4477,6 +4526,7 @@ class CheckedNumberOrOddballToHoleyFloat64
                                                 NodeType assumed_input_type)
       : Base(bitfield), assumed_input_type_(assumed_input_type) {
     DCHECK(NodeTypeIs(assumed_input_type, NodeType::kNumberOrOddball));
+    DCHECK(NodeTypeIs(NodeType::kNumber, assumed_input_type));
     // CheckedNumberToFloat64 should be used instead for kNumber.
     DCHECK(!NodeTypeIs(assumed_input_type, NodeType::kNumber));
   }
@@ -4514,6 +4564,7 @@ class UnsafeNumberOrOddballToFloat64
                                           NodeType assumed_input_type)
       : Base(bitfield), assumed_input_type_(assumed_input_type) {
     DCHECK(NodeTypeIs(assumed_input_type, NodeType::kNumberOrOddball));
+    DCHECK(NodeTypeIs(NodeType::kNumber, assumed_input_type));
     // UnsafeNumberToFloat64 should be used instead for kNumber.
     DCHECK(!NodeTypeIs(assumed_input_type, NodeType::kNumber));
   }
@@ -4541,6 +4592,8 @@ class UnsafeNumberOrOddballToHoleyFloat64
                                                NodeType assumed_input_type)
       : Base(bitfield), assumed_input_type_(assumed_input_type) {
     DCHECK(NodeTypeIs(assumed_input_type, NodeType::kNumberOrOddball));
+    DCHECK(NodeTypeIs(NodeType::kNumber, assumed_input_type));
+    DCHECK(!NodeTypeIs(assumed_input_type, NodeType::kNumber));
   }
 
   static constexpr OpProperties kProperties = OpProperties::HoleyFloat64();
@@ -5326,10 +5379,15 @@ class HeapConstant : public FixedInputValueNodeT<0, HeapConstant> {
  public:
   using OutputRegister = Register;
 
-  explicit HeapConstant(uint64_t bitfield, compiler::HeapObjectRef object)
-      : Base(bitfield), object_(object) {
+  explicit HeapConstant(uint64_t bitfield, compiler::HeapObjectRef object,
+                        compiler::JSHeapBroker* broker);
+
+  explicit HeapConstant(uint64_t bitfield, compiler::HeapObjectRef object,
+                        NodeType type)
+      : Base(bitfield), type_(type), object_(object) {
     DCHECK(!object_.IsAnyHole());
     DCHECK(!object_.IsUndefined());
+    DCHECK(!IsEmptyNodeType(type_));
   }
 
   bool ToBoolean(LocalIsolate* local_isolate) const {
@@ -5347,12 +5405,11 @@ class HeapConstant : public FixedInputValueNodeT<0, HeapConstant> {
 
   compiler::HeapObjectRef ref() const { return object_; }
 
-  NodeType type(compiler::JSHeapBroker* broker) {
-    compiler::HeapObjectRef ref = TryGetConstant(broker).value();
-    return StaticTypeForConstant(broker, ref);
-  }
+  NodeType type() const { return type_; }
 
  private:
+  // Snapshotted because strings can be internalized concurrently in place.
+  const NodeType type_;
   const compiler::HeapObjectRef object_;
 };
 
@@ -5381,20 +5438,7 @@ class RootConstant : public FixedInputValueNodeT<0, RootConstant> {
 
   RootIndex index() const { return index_; }
 
-  NodeType type(compiler::JSHeapBroker* broker) {
-    switch (index()) {
-      case RootIndex::kTrueValue:
-      case RootIndex::kFalseValue:
-        return NodeType::kBoolean;
-      case RootIndex::kUndefinedValue:
-        return NodeType::kUndefined;
-      case RootIndex::kNullValue:
-        return NodeType::kNull;
-      default:
-        compiler::HeapObjectRef ref = TryGetConstant(broker).value();
-        return StaticTypeForConstant(broker, ref);
-    }
-  }
+  NodeType type(compiler::JSHeapBroker* broker);
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
@@ -7725,6 +7769,7 @@ class AssumeType : public NodeT<AssumeType> {
   static constexpr OpProperties kProperties = OpProperties::Pure();
 
   NodeType asserted_type() const { return asserted_type_; }
+  void set_asserted_type(NodeType type) { asserted_type_ = type; }
   auto options() const { return std::tuple{asserted_type_}; }
   void VerifyInputs() const { DCHECK_EQ(input_count(), 1); }
 #ifdef V8_COMPRESS_POINTERS
@@ -7734,7 +7779,7 @@ class AssumeType : public NodeT<AssumeType> {
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
 
  private:
-  const NodeType asserted_type_;
+  NodeType asserted_type_;
 };
 
 class Retain : public FixedInputNodeT<1, Retain> {
@@ -11869,6 +11914,15 @@ class JumpLoop : public UnconditionalControlNodeT<JumpLoop> {
   // to preserve Sminess of loop phis.
   static constexpr OpProperties kProperties =
       OpProperties::DeoptCheckpoint() | Base::kProperties;
+
+  // Un-shadow NodeTMixin::properties() (which statically returns kProperties)
+  // so callers observe the dropped DeoptCheckpoint in bitfield_.
+  using NodeBase::properties;
+  void DropDeoptCheckpoint() {
+    if (properties().has_eager_deopt_info()) {
+      set_properties(Base::kProperties);
+    }
+  }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);

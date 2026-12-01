@@ -4,6 +4,7 @@
 
 #include "src/json/json-parser.h"
 
+#include <iterator>
 #include <optional>
 
 #include "hwy/highway.h"
@@ -377,7 +378,7 @@ bool JsonParseInternalizer::RecurseAndApply(Handle<JSReceiver> holder,
                                             Handle<String> name,
                                             Handle<Object> val_node,
                                             Handle<Object> snapshot) {
-  STACK_CHECK(isolate_, false);
+  STACK_CHECK_VALUE(isolate_, false);
   DCHECK(IsCallable(*reviver_));
   DirectHandle<Object> result;
   ASSIGN_RETURN_ON_EXCEPTION_VALUE(
@@ -463,8 +464,8 @@ bool JsonParser<Char>::IsSpecialString() {
   V("NaN")
   switch (length) {
 #define CASE(n)          \
-  case arraysize(n) - 1: \
-    return CompareCharsEqual(chars_ + offset, n, arraysize(n) - 1);
+  case std::size(n) - 1: \
+    return CompareCharsEqual(chars_ + offset, n, std::size(n) - 1);
     CASES(CASE)
     default:
       return false;
@@ -597,7 +598,8 @@ void JsonParser<Char>::ReportUnexpectedToken(
   }
 
   Handle<Script> script(factory->NewScript(original_source_));
-  DCHECK_IMPLIES(isolate_->NeedsSourcePositions(), script->has_line_ends());
+  DCHECK_IMPLIES(isolate_->NeedsSourcePositionsAndLineEnds(),
+                 script->has_line_ends());
   if (script_details_.has_value()) {
     const ScriptDetails& details = script_details_.value();
     DisallowGarbageCollection no_gc;
@@ -620,7 +622,7 @@ void JsonParser<Char>::ReportUnexpectedToken(
   MessageLocation location(script, pos, pos + 1);
   DirectHandle<Object> args[] = {arg, arg2, arg3};
   size_t num_args = 0;
-  while (num_args < arraysize(args) && !args[num_args].is_null()) {
+  while (num_args < std::size(args) && !args[num_args].is_null()) {
     ++num_args;
   }
   isolate()->ThrowAt(

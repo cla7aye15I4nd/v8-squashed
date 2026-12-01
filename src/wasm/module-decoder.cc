@@ -507,12 +507,14 @@ class ValidateFunctionsTask : public JobTask {
     FunctionBody body{function.sig, function.code.offset(),
                       wire_bytes_.begin() + function.code.offset(),
                       wire_bytes_.begin() + function.code.end_offset()};
+    FunctionBodyHints hints;
     DecodeResult validation_result = ValidateFunctionBody(
-        zone, enabled_features_, module_, detected_features, body);
+        zone, enabled_features_, module_, detected_features, body, &hints);
     if (V8_UNLIKELY(validation_result.failed())) {
       SetError(func_index, std::move(validation_result).error());
       return false;
     }
+    function.set_hints(hints);
     return true;
   }
 
@@ -608,6 +610,7 @@ WasmError GetWasmErrorWithName(base::Vector<const uint8_t> wire_bytes,
 DecodedNameSection::DecodedNameSection(base::Vector<const uint8_t> wire_bytes,
                                        WireBytesRef name_section) {
   if (name_section.is_empty()) return;  // No name section.
+  DCHECK(ModuleWireBytes(wire_bytes).BoundsCheck(name_section));
   Decoder decoder(wire_bytes.begin() + name_section.offset(),
                   wire_bytes.begin() + name_section.end_offset(),
                   name_section.offset());

@@ -769,7 +769,8 @@ compiler::OptionalHeapObjectRef ValueNode::TryGetConstant(
     return c->object();
   }
   if (RootConstant* c = TryCast<RootConstant>()) {
-    return MakeRef(broker, broker->local_isolate()->root_handle(c->index()))
+    return MakeRef(broker,
+                   broker->local_isolate_or_isolate()->root_handle(c->index()))
         .AsHeapObject();
   }
   return {};
@@ -1212,12 +1213,45 @@ DirectHandle<Object> HoleyFloat64Constant::DoReify(
   UNREACHABLE();
 }
 
+namespace {
+
+NodeType StaticTypeForConstant(compiler::JSHeapBroker* broker,
+                               compiler::HeapObjectRef ref) {
+  if (ref.HoleType() != compiler::HoleType::kNone) {
+    return NodeType::kOtherHeapObject;
+  }
+  NodeType type = StaticTypeForMap(ref.map(broker), broker);
+  DCHECK(!IsEmptyNodeType(type));
+  return type;
+}
+
+}  // namespace
+
+HeapConstant::HeapConstant(uint64_t bitfield, compiler::HeapObjectRef object,
+                           compiler::JSHeapBroker* broker)
+    : HeapConstant(bitfield, object, StaticTypeForConstant(broker, object)) {}
+
 DirectHandle<Object> HeapConstant::DoReify(LocalIsolate* isolate) const {
   return object_.object();
 }
 
 DirectHandle<Object> TrustedConstant::DoReify(LocalIsolate* isolate) const {
   return object_.object();
+}
+
+NodeType RootConstant::type(compiler::JSHeapBroker* broker) {
+  switch (index()) {
+    case RootIndex::kTrueValue:
+    case RootIndex::kFalseValue:
+      return NodeType::kBoolean;
+    case RootIndex::kUndefinedValue:
+      return NodeType::kUndefined;
+    case RootIndex::kNullValue:
+      return NodeType::kNull;
+    default:
+      compiler::HeapObjectRef ref = TryGetConstant(broker).value();
+      return StaticTypeForConstant(broker, ref);
+  }
 }
 
 Handle<Object> RootConstant::DoReify(LocalIsolate* isolate) const {
@@ -3195,19 +3229,11 @@ void UseRegisterOrImmediate(Input left, Input right) {
   }
 }
 
-}  // namespace
-
-void Int32Compare::SetValueLocationConstraints() {
-  UseRegisterOrImmediate(LeftInput(), RightInput());
-  DefineAsRegister(this);
-}
-
-void Int32Compare::GenerateCode(MaglevAssembler* masm,
-                                const ProcessingState& state) {
-  Register result = ToRegister(this->result());
+void GenerateWord32Compare(MaglevAssembler* masm, Input left, Input right,
+                           Condition condition, Register result) {
   Label is_true, end;
-  __ CompareInt32AndJumpIf(LeftInput(), RightInput(), ConditionFor(operation()),
-                           &is_true, Label::Distance::kNear);
+  __ CompareInt32AndJumpIf(left, right, condition, &is_true,
+                           Label::Distance::kNear);
   // TODO(leszeks): Investigate loading existing materialisations of roots here,
   // if available.
   __ LoadRoot(result, RootIndex::kFalseValue);
@@ -3217,6 +3243,31 @@ void Int32Compare::GenerateCode(MaglevAssembler* masm,
     __ LoadRoot(result, RootIndex::kTrueValue);
   }
   __ bind(&end);
+}
+
+}  // namespace
+
+void Int32Compare::SetValueLocationConstraints() {
+  UseRegisterOrImmediate(LeftInput(), RightInput());
+  DefineAsRegister(this);
+}
+
+void Int32Compare::GenerateCode(MaglevAssembler* masm,
+                                const ProcessingState& state) {
+  GenerateWord32Compare(masm, LeftInput(), RightInput(),
+                        ConditionFor(operation()), ToRegister(result()));
+}
+
+void Uint32Compare::SetValueLocationConstraints() {
+  UseRegisterOrImmediate(LeftInput(), RightInput());
+  DefineAsRegister(this);
+}
+
+void Uint32Compare::GenerateCode(MaglevAssembler* masm,
+                                 const ProcessingState& state) {
+  GenerateWord32Compare(masm, LeftInput(), RightInput(),
+                        UnsignedConditionFor(operation()),
+                        ToRegister(result()));
 }
 
 void Int32ToBoolean::SetValueLocationConstraints() {
@@ -8723,13 +8774,10 @@ void Jump::GenerateCode(MaglevAssembler* masm, const ProcessingState& state) {
   }
 }
 
-void CheckpointedJump::SetValueLocationConstraints() {}
+void CheckpointedJump::SetValueLocationConstraints() { UNREACHABLE(); }
 void CheckpointedJump::GenerateCode(MaglevAssembler* masm,
                                     const ProcessingState& state) {
-  // Avoid emitting a jump to the next block.
-  if (target() != state.next_block()) {
-    __ Jump(target()->label());
-  }
+  UNREACHABLE();
 }
 
 void JumpLoop::SetValueLocationConstraints() {}

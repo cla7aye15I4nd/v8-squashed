@@ -505,8 +505,7 @@ void MaglevGraphBuilder::MaglevSubGraphBuilder::EndLoop(LoopLabel* loop_label) {
   {
     BorrowParentKnownNodeAspects borrow(this);
     merge_state->MergeLoop(builder_->graph(), builder_->is_tracing(),
-                           *dummy_unit_, variable_frame_, block,
-                           builder_->GetLatestCheckpointedFrame());
+                           *dummy_unit_, variable_frame_, block);
   }
   block->set_predecessor_id(merge_state->predecessor_count() - 1);
 }
@@ -2491,6 +2490,18 @@ ReduceResult MaglevGraphBuilder::VisitCompareOperation() {
         return ReduceResult::Done();
       }
       if (TryConstantFoldUint32ComparedToZero(left, right)) {
+        return ReduceResult::Done();
+      }
+      if (left->is_uint32() && right->is_uint32()) {
+        if (TryConstantFoldEqual(left, right)) return ReduceResult::Done();
+        if (auto folded = reducer_.TryFoldUint32CompareOperation(kOperation,
+                                                                 left, right)) {
+          SetAccumulator(GetBooleanConstant(*folded));
+          return ReduceResult::Done();
+        }
+        SortCommute(left, right);
+        SetAccumulator(AddNewNodeNoInputConversion<Uint32Compare>({left, right},
+                                                                  kOperation));
         return ReduceResult::Done();
       }
       auto assumed_input_type = GetAssumedInputType(hint);
@@ -14837,8 +14848,7 @@ ReduceResult MaglevGraphBuilder::VisitJumpLoop() {
       // Let's see if we can finish this loop without peeling it.
       if (!merge_states_[target]->AsLoopHeader()->TryMergeLoop(
               broker(), graph(), is_tracing(), *compilation_unit(),
-              current_interpreter_frame_, FinishLoopBlock,
-              GetLatestCheckpointedFrame())) {
+              current_interpreter_frame_, FinishLoopBlock)) {
         merge_states_[target]->MergeDeadLoop(*compilation_unit());
       }
       if (is_loop_effect_tracking_enabled()) {
@@ -14849,7 +14859,7 @@ ReduceResult MaglevGraphBuilder::VisitJumpLoop() {
     BasicBlock* block = FinishLoopBlock();
     merge_states_[target]->AsLoopHeader()->MergeLoop(
         graph(), is_tracing(), *compilation_unit(), current_interpreter_frame_,
-        block, GetLatestCheckpointedFrame());
+        block);
     block->set_predecessor_id(merge_states_[target]->predecessor_count() - 1);
     if (is_peeled_loop) {
       DCHECK(!in_peeled_iteration());
@@ -15168,16 +15178,24 @@ MaglevGraphBuilder::BranchResult MaglevGraphBuilder::BuildBranchIfRootConstant(
       return BuildBranchIfReferenceEqual(
           builder, node->Cast<TaggedNotEqual>()->LeftInput().node(),
           node->Cast<TaggedNotEqual>()->RightInput().node());
-    case Opcode::kInt32Compare:
+    case Opcode::kInt32Compare: {
+      auto* compare = node->Cast<Int32Compare>();
       return builder.template Build<BranchIfInt32Compare>(
-          {node->Cast<Int32Compare>()->LeftInput().node(),
-           node->Cast<Int32Compare>()->RightInput().node()},
-          node->Cast<Int32Compare>()->operation());
-    case Opcode::kFloat64Compare:
+          {compare->LeftInput().node(), compare->RightInput().node()},
+          compare->operation());
+    }
+    case Opcode::kUint32Compare: {
+      auto* compare = node->Cast<Uint32Compare>();
+      return BuildBranchIfUint32Compare(builder, compare->operation(),
+                                        compare->LeftInput().node(),
+                                        compare->RightInput().node());
+    }
+    case Opcode::kFloat64Compare: {
+      auto* compare = node->Cast<Float64Compare>();
       return builder.template Build<BranchIfFloat64Compare>(
-          {node->Cast<Float64Compare>()->LeftInput().node(),
-           node->Cast<Float64Compare>()->RightInput().node()},
-          node->Cast<Float64Compare>()->operation());
+          {compare->LeftInput().node(), compare->RightInput().node()},
+          compare->operation());
+    }
     case Opcode::kInt32ToBoolean:
       if (node->Cast<Int32ToBoolean>()->flip()) {
         builder.SwapTargets();

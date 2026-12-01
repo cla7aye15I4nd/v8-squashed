@@ -20,6 +20,7 @@
 #include "src/compiler/wasm-compiler.h"
 #include "src/debug/debug.h"
 #include "src/handles/global-handles-inl.h"
+#include "src/init/v8.h"
 #include "src/logging/counters.h"
 #include "src/logging/metrics.h"
 #include "src/objects/managed.h"
@@ -1122,8 +1123,13 @@ DecodeResult ValidateSingleFunction(Zone* zone, const WasmModule* module,
                                     WasmDetectedFeatures* detected_features) {
   const WasmFunction* func = &module->functions[func_index];
   FunctionBody body{func->sig, func->code.offset(), code.begin(), code.end()};
-  return ValidateFunctionBody(zone, enabled_features, module, detected_features,
-                              body);
+  FunctionBodyHints hints;
+  DecodeResult result = ValidateFunctionBody(zone, enabled_features, module,
+                                             detected_features, body, &hints);
+  if (V8_LIKELY(result.ok())) {
+    func->set_hints(hints);
+  }
+  return result;
 }
 
 class CompileLazyTimingScope {
@@ -1455,7 +1461,7 @@ void TransitiveTypeFeedbackProcessor::ProcessFunction(int func_index) {
   // See {UpdateCallRefOrIndirectIC} in {wasm.tq} for how this is written.
   // Since this is combining untrusted data ({feedback} vector on the JS heap)
   // with trusted data ({call_targets}), make sure to avoid an OOB access.
-  uint32_t checked_feedback_length = feedback->ulength().value();
+  const uint32_t checked_feedback_length = feedback->length().value();
   // The first slot is reserved for total invocation count.
   SBXCHECK_EQ(checked_feedback_length,
               call_targets.size() * FeedbackConstants::kSlotsPerInstruction +
@@ -1503,7 +1509,7 @@ void TransitiveTypeFeedbackProcessor::ProcessFunction(int func_index) {
       // Polymorphic call_ref or call_indirect.
       Tagged<FixedArray> polymorphic = Cast<FixedArray>(first_slot);
       DCHECK(IsUndefined(second_slot));
-      uint32_t checked_polymorphic_length = polymorphic->ulength().value();
+      const uint32_t checked_polymorphic_length = polymorphic->length().value();
       SBXCHECK_LE(checked_polymorphic_length,
                   FeedbackConstants::kSlotsPerInstruction * kMaxPolymorphism);
       if (sentinel_or_target == FunctionTypeFeedback::kCallRef) {
@@ -2797,15 +2803,15 @@ void AsyncCompileJob::Failed(std::string_view failure_reason) && {
   }
 
   DCHECK(!failure_reason.empty());
-  if (isolate->HasCrashKeyStringCallbacks()) {
+  if (V8::HasCrashKeyCallbacks()) {
     // Crash keys allocated via the embedder callback are process-wide and never
     // freed, while mutating a single CrashKey across threads requires external
     // synchronization (e.g. Crashpad's StringAnnotation::Set).
     static base::LazyMutex crash_key_mutex = LAZY_MUTEX_INITIALIZER;
     base::MutexGuard guard(crash_key_mutex.Pointer());
-    static v8::CrashKey crash_key = isolate->AllocateCrashKeyString(
+    static v8::CrashKey crash_key = V8::AllocateCrashKey(
         "v8-wasm-streaming-error", v8::CrashKeySize::Size1024);
-    isolate->SetCrashKeyString(crash_key, failure_reason);
+    V8::SetCrashKey(crash_key, failure_reason);
   }
 
   // Revalidate the whole module to produce a deterministic error message.

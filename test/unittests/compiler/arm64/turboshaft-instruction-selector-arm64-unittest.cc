@@ -1861,6 +1861,48 @@ TEST_F(TurboshaftInstructionSelectorTest, ConditionalTraps) {
     EXPECT_NE(kFlags_conditional_trap, s[0]->flags_mode());
   }
 }
+
+TEST_F(TurboshaftInstructionSelectorTest, CompareAgainstZeroAndTrap) {
+  {
+    StreamBuilder m(this, MachineType::Int32(), MachineType::Int32());
+    OpIndex p0 = m.Parameter(0);
+    m.TrapIf(m.Word32Equal(p0, m.Int32Constant(0)), TrapId::kTrapDivByZero);
+    m.Return(m.Int32Constant(0));
+    Stream s = m.Build();
+    ASSERT_LE(1U, s.size());
+    EXPECT_EQ(kArm64CompareAndBranch32, s[0]->arch_opcode());
+    EXPECT_EQ(kFlags_trap, s[0]->flags_mode());
+    EXPECT_EQ(kEqual, s[0]->flags_condition());
+    EXPECT_EQ(2U, s[0]->InputCount());  // The trap id is also an input.
+    EXPECT_EQ(s.ToVreg(p0), s.ToVreg(s[0]->InputAt(0)));
+  }
+  {
+    StreamBuilder m(this, MachineType::Int32(), MachineType::Int32());
+    OpIndex p0 = m.Parameter(0);
+    m.TrapIfNot(p0, TrapId::kTrapIllegalCast);
+    m.Return(m.Int32Constant(0));
+    Stream s = m.Build();
+    ASSERT_LE(1U, s.size());
+    EXPECT_EQ(kArm64CompareAndBranch32, s[0]->arch_opcode());
+    EXPECT_EQ(kFlags_trap, s[0]->flags_mode());
+    EXPECT_EQ(kEqual, s[0]->flags_condition());
+    EXPECT_EQ(2U, s[0]->InputCount());
+    EXPECT_EQ(s.ToVreg(p0), s.ToVreg(s[0]->InputAt(0)));
+  }
+  {
+    StreamBuilder m(this, MachineType::Int32(), MachineType::Int64());
+    OpIndex p0 = m.Parameter(0);
+    m.TrapIf(m.Word64Equal(p0, m.Int64Constant(0)), TrapId::kTrapDivByZero);
+    m.Return(m.Int32Constant(0));
+    Stream s = m.Build();
+    ASSERT_LE(1U, s.size());
+    EXPECT_EQ(kArm64CompareAndBranch, s[0]->arch_opcode());
+    EXPECT_EQ(kFlags_trap, s[0]->flags_mode());
+    EXPECT_EQ(kEqual, s[0]->flags_condition());
+    EXPECT_EQ(2U, s[0]->InputCount());
+    EXPECT_EQ(s.ToVreg(p0), s.ToVreg(s[0]->InputAt(0)));
+  }
+}
 #endif  // V8_ENABLE_WEBASSEMBLY
 
 TEST_F(TurboshaftInstructionSelectorTest, ConditionalBranches) {
@@ -7709,6 +7751,40 @@ TEST_P(TurboshaftInstructionSelectorMemoryAccessTest, LoadWithImmediateIndex) {
     ASSERT_EQ(1U, s[0]->OutputCount());
   }
 }
+
+#ifdef V8_ENABLE_SANDBOX
+TEST_F(TurboshaftInstructionSelectorTest,
+       LoadProtectedPointerWithImmediateIndex) {
+  TRACED_FOREACH(int32_t, index, kLoadStoreImmediates32) {
+    StreamBuilder m(this, MachineType::ProtectedPointer(),
+                    MachineType::Pointer());
+    m.Return(m.Load(MemoryRepresentation::ProtectedPointer(),
+                    RegisterRepresentation::Tagged(), m.Parameter(0),
+                    m.Int64Constant(index)));
+    Stream s = m.Build();
+    ASSERT_EQ(1U, s.size());
+    EXPECT_EQ(kArm64LdrDecompressProtected, s[0]->arch_opcode());
+    ASSERT_EQ(2U, s[0]->InputCount());
+    EXPECT_EQ(kMode_MRI, s[0]->addressing_mode());
+    ASSERT_EQ(InstructionOperand::IMMEDIATE, s[0]->InputAt(1)->kind());
+    EXPECT_EQ(index, s.ToInt32(s[0]->InputAt(1)));
+  }
+  // Offsets not encodable as a 32-bit load immediate use a register.
+  const int32_t kNonImmediates[] = {-257, 257, 16384};
+  TRACED_FOREACH(int32_t, index, kNonImmediates) {
+    StreamBuilder m(this, MachineType::ProtectedPointer(),
+                    MachineType::Pointer());
+    m.Return(m.Load(MemoryRepresentation::ProtectedPointer(),
+                    RegisterRepresentation::Tagged(), m.Parameter(0),
+                    m.Int64Constant(index)));
+    Stream s = m.Build();
+    ASSERT_EQ(1U, s.size());
+    EXPECT_EQ(kArm64LdrDecompressProtected, s[0]->arch_opcode());
+    EXPECT_EQ(kMode_MRR, s[0]->addressing_mode());
+    EXPECT_EQ(2U, s[0]->InputCount());
+  }
+}
+#endif  // V8_ENABLE_SANDBOX
 
 TEST_P(TurboshaftInstructionSelectorMemoryAccessTest, StoreWithParameters) {
   const MemoryAccess memacc = GetParam();

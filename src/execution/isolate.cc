@@ -2420,13 +2420,13 @@ void Isolate::PrintMinimalStack(FILE* out) {
 }
 
 void Isolate::ReportStackAsCrashKey() {
-  if (!HasCrashKeyStringCallbacks()) {
+  if (!V8::HasCrashKeyCallbacks()) {
     return;
   }
 
   constexpr size_t kMaximumStackLengthBytes = 1024;
   std::string stack = BuildMinimalStack(kMaximumStackLengthBytes);
-  AddCrashKeyString("v8-oom-stack", CrashKeySize::Size1024, stack);
+  V8::AddCrashKey("v8-oom-stack", CrashKeySize::Size1024, stack);
 }
 
 void Isolate::SetFailedAccessCheckCallback(
@@ -5477,6 +5477,8 @@ Isolate::~Isolate() {
   store_stub_cache_ = nullptr;
   delete define_own_stub_cache_;
   define_own_stub_cache_ = nullptr;
+  delete prototype_has_cache_;
+  prototype_has_cache_ = nullptr;
 
   delete materialized_object_store_;
   materialized_object_store_ = nullptr;
@@ -6289,6 +6291,7 @@ bool Isolate::Init(SnapshotData* startup_snapshot_data,
   load_stub_cache_ = new StubCache(this);
   store_stub_cache_ = new StubCache(this);
   define_own_stub_cache_ = new StubCache(this);
+  prototype_has_cache_ = new PrototypeHasCache();
   materialized_object_store_ = new MaterializedObjectStore(this);
   regexp_stack_ = regexp::Stack::New();
   isolate_data_.set_regexp_static_result_offsets_vector(
@@ -6963,8 +6966,9 @@ bool Isolate::use_optimizer() {
          CpuFeatures::SupportsOptimizer() && !is_precise_count_code_coverage();
 }
 
-bool Isolate::NeedsDetailedOptimizedCodeLineInfo() const {
-  return NeedsSourcePositions() || detailed_source_positions_for_profiling();
+bool Isolate::NeedsSourcePositionTables() const {
+  return NeedsSourcePositionsAndLineEnds() ||
+         detailed_source_positions_for_profiling();
 }
 
 bool Isolate::IsLoggingCodeCreation() const {
@@ -6977,7 +6981,7 @@ bool Isolate::AllowsCodeCompaction() const {
   return v8_flags.compact_code_space && logger()->allows_code_compaction();
 }
 
-bool Isolate::NeedsSourcePositions() const {
+bool Isolate::NeedsSourcePositionsAndLineEnds() const {
   return
       // Static conditions.
       v8_flags.trace_deopt || v8_flags.trace_turbo ||
@@ -7693,52 +7697,6 @@ FilterETWSessionByURLResult Isolate::RunFilterETWSessionByURLCallback(
 
 #endif  // V8_ENABLE_ETW_STACK_WALKING
 
-void Isolate::SetCrashKeyStringCallbacks(
-    AllocateCrashKeyStringCallback allocate_callback,
-    SetCrashKeyStringCallback set_callback) {
-  allocate_crash_key_string_callback_ = allocate_callback;
-  set_crash_key_string_callback_ = set_callback;
-}
-
-bool Isolate::HasCrashKeyStringCallbacks() {
-  if (V8::HasCrashKeyCallbacks()) return true;
-  DCHECK_EQ(static_cast<bool>(allocate_crash_key_string_callback_),
-            static_cast<bool>(set_crash_key_string_callback_));
-  return static_cast<bool>(allocate_crash_key_string_callback_);
-}
-
-CrashKey Isolate::AllocateCrashKeyString(const char key[], CrashKeySize size) {
-  if (V8::HasCrashKeyCallbacks()) {
-    return V8::AllocateCrashKey(key, size);
-  }
-  CHECK(HasCrashKeyStringCallbacks());
-#if DEBUG
-  // Keys are limited in their length, see
-  // crash_reporter::internal::kCrashKeyStorageKeySize in
-  // components/crash/core/common/crash_key.h.
-  static constexpr size_t kCrashKeyStorageKeySize = 40;
-  DCHECK_LT(strlen(key), kCrashKeyStorageKeySize);
-#endif  // DEBUG
-  return allocate_crash_key_string_callback_(key, size);
-}
-
-CrashKey Isolate::AddCrashKeyString(const char key[], CrashKeySize size,
-                                    std::string_view value) {
-  CrashKey crash_key = AllocateCrashKeyString(key, size);
-  SetCrashKeyString(crash_key, value);
-  return crash_key;
-}
-
-void Isolate::SetCrashKeyString(CrashKey key, std::string_view value) {
-  if (!key) return;
-  if (V8::HasCrashKeyCallbacks()) {
-    V8::SetCrashKey(key, value);
-    return;
-  }
-  if (!set_crash_key_string_callback_) return;
-  set_crash_key_string_callback_(key, value);
-}
-
 void Isolate::SetReleaseCppHeapCallback(
     v8::Isolate::ReleaseCppHeapCallback callback) {
   release_cpp_heap_callback_ = callback;
@@ -8283,15 +8241,26 @@ bool StackLimitCheck::HandleStackOverflowAndTerminationRequest() {
   return false;
 }
 
+namespace {
+// Guard {sp - gap} against unsigned underflow when a 32-bit stack sits below
+// {gap} (e.g. a low-placed secondary Wasm stack).
+bool StackBelowLimitWithGap(uintptr_t sp, uintptr_t gap, uintptr_t limit) {
+  return sp < gap || sp - gap < limit;
+}
+}  // namespace
+
 bool StackLimitCheck::JsHasOverflowed(uintptr_t gap) const {
   StackGuard* stack_guard = isolate_->stack_guard();
 #ifdef USE_SIMULATOR
   // The simulator uses a separate JS stack.
   Address jssp_address = Simulator::current(isolate_)->get_sp();
   uintptr_t jssp = static_cast<uintptr_t>(jssp_address);
-  if (jssp - gap < stack_guard->real_jslimit()) return true;
+  if (StackBelowLimitWithGap(jssp, gap, stack_guard->real_jslimit())) {
+    return true;
+  }
 #endif  // USE_SIMULATOR
-  return GetCurrentStackPosition() - gap < stack_guard->real_climit();
+  return StackBelowLimitWithGap(GetCurrentStackPosition(), gap,
+                                stack_guard->real_climit());
 }
 
 #if V8_ENABLE_WEBASSEMBLY
@@ -8317,12 +8286,14 @@ bool StackLimitCheck::WasmHasOverflowed(uintptr_t gap) const {
     // Use it if code is executed on the central stack.
     Address jssp_address = Simulator::current(isolate_)->get_sp();
     uintptr_t jssp = static_cast<uintptr_t>(jssp_address);
-    if (jssp - gap < stack_guard->real_jslimit()) return true;
+    if (StackBelowLimitWithGap(jssp, gap, stack_guard->real_jslimit())) {
+      return true;
+    }
 #endif  // USE_SIMULATOR
     sp = GetCurrentStackPosition();
     limit = stack_guard->real_climit();
   }
-  return sp - gap < limit;
+  return StackBelowLimitWithGap(sp, gap, limit);
 }
 
 bool StackLimitCheck::WasmGrowableStackHasOverflowed(uintptr_t gap) const {
@@ -8336,7 +8307,7 @@ bool StackLimitCheck::WasmGrowableStackHasOverflowed(uintptr_t gap) const {
 #endif
   DCHECK(active_stack->Contains(sp));
   uintptr_t limit = reinterpret_cast<uintptr_t>(active_stack->jslimit());
-  return sp - gap < limit;
+  return StackBelowLimitWithGap(sp, gap, limit);
 }
 #endif
 

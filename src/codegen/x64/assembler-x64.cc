@@ -2952,7 +2952,7 @@ void Assembler::movq(XMMRegister dst, XMMRegister src) {
 void Assembler::movdqa(Operand dst, XMMRegister src) {
   EnsureSpace ensure_space(this);
   emit(0x66);
-  emit_rex_64(src, dst);
+  emit_optional_rex_32(src, dst);
   emit(0x0F);
   emit(0x7F);
   emit_sse_operand(src, dst);
@@ -2961,7 +2961,7 @@ void Assembler::movdqa(Operand dst, XMMRegister src) {
 void Assembler::movdqa(XMMRegister dst, Operand src) {
   EnsureSpace ensure_space(this);
   emit(0x66);
-  emit_rex_64(dst, src);
+  emit_optional_rex_32(dst, src);
   emit(0x0F);
   emit(0x6F);
   emit_sse_operand(dst, src);
@@ -2970,7 +2970,7 @@ void Assembler::movdqa(XMMRegister dst, Operand src) {
 void Assembler::movdqa(XMMRegister dst, XMMRegister src) {
   EnsureSpace ensure_space(this);
   emit(0x66);
-  emit_rex_64(src, dst);
+  emit_optional_rex_32(src, dst);
   emit(0x0F);
   emit(0x7F);
   emit_sse_operand(src, dst);
@@ -2979,7 +2979,7 @@ void Assembler::movdqa(XMMRegister dst, XMMRegister src) {
 void Assembler::movdqu(Operand dst, XMMRegister src) {
   EnsureSpace ensure_space(this);
   emit(0xF3);
-  emit_rex_64(src, dst);
+  emit_optional_rex_32(src, dst);
   emit(0x0F);
   emit(0x7F);
   emit_sse_operand(src, dst);
@@ -2988,7 +2988,7 @@ void Assembler::movdqu(Operand dst, XMMRegister src) {
 void Assembler::movdqu(XMMRegister dst, Operand src) {
   EnsureSpace ensure_space(this);
   emit(0xF3);
-  emit_rex_64(dst, src);
+  emit_optional_rex_32(dst, src);
   emit(0x0F);
   emit(0x6F);
   emit_sse_operand(dst, src);
@@ -2997,7 +2997,7 @@ void Assembler::movdqu(XMMRegister dst, Operand src) {
 void Assembler::movdqu(XMMRegister dst, XMMRegister src) {
   EnsureSpace ensure_space(this);
   emit(0xF3);
-  emit_rex_64(dst, src);
+  emit_optional_rex_32(dst, src);
   emit(0x0F);
   emit(0x6F);
   emit_sse_operand(dst, src);
@@ -3395,7 +3395,7 @@ void Assembler::cvttsd2siq(Register dst, Operand src) {
 void Assembler::cvttps2dq(XMMRegister dst, Operand src) {
   EnsureSpace ensure_space(this);
   emit(0xF3);
-  emit_rex_64(dst, src);
+  emit_optional_rex_32(dst, src);
   emit(0x0F);
   emit(0x5B);
   emit_sse_operand(dst, src);
@@ -3404,7 +3404,7 @@ void Assembler::cvttps2dq(XMMRegister dst, Operand src) {
 void Assembler::cvttps2dq(XMMRegister dst, XMMRegister src) {
   EnsureSpace ensure_space(this);
   emit(0xF3);
-  emit_rex_64(dst, src);
+  emit_optional_rex_32(dst, src);
   emit(0x0F);
   emit(0x5B);
   emit_sse_operand(dst, src);
@@ -4656,7 +4656,7 @@ void Assembler::emit_sse_operand(XMMRegister reg, Operand adr,
 
 void Assembler::vinstr_evex(uint8_t op, XMMRegister dst, XMMRegister src1,
                             XMMRegister src2, SIMDPrefix pp, LeadingOpcode m,
-                            VexW w, OpMask mask, MaskingType z,
+                            VexW w, KRegister mask, MaskingType z,
                             CpuFeature feature) {
   DCHECK(IsEnabled(feature));
   EnsureSpace ensure_space(this);
@@ -4667,7 +4667,7 @@ void Assembler::vinstr_evex(uint8_t op, XMMRegister dst, XMMRegister src1,
 
 void Assembler::vinstr_evex(uint8_t op, XMMRegister dst, XMMRegister src1,
                             Operand src2, SIMDPrefix pp, LeadingOpcode m,
-                            VexW w, TupleType tuple_type, OpMask mask,
+                            VexW w, TupleType tuple_type, KRegister mask,
                             MaskingType z, CpuFeature feature) {
   DCHECK(IsEnabled(feature));
   EnsureSpace ensure_space(this);
@@ -4679,7 +4679,7 @@ void Assembler::vinstr_evex(uint8_t op, XMMRegister dst, XMMRegister src1,
 
 void Assembler::vinstr_evex(uint8_t op, YMMRegister dst, YMMRegister src1,
                             YMMRegister src2, SIMDPrefix pp, LeadingOpcode m,
-                            VexW w, OpMask mask, MaskingType z,
+                            VexW w, KRegister mask, MaskingType z,
                             CpuFeature feature) {
   DCHECK(IsEnabled(feature));
   EnsureSpace ensure_space(this);
@@ -4690,7 +4690,7 @@ void Assembler::vinstr_evex(uint8_t op, YMMRegister dst, YMMRegister src1,
 
 void Assembler::vinstr_evex(uint8_t op, YMMRegister dst, YMMRegister src1,
                             Operand src2, SIMDPrefix pp, LeadingOpcode m,
-                            VexW w, TupleType tuple_type, OpMask mask,
+                            VexW w, TupleType tuple_type, KRegister mask,
                             MaskingType z, CpuFeature feature) {
   DCHECK(IsEnabled(feature));
   EnsureSpace ensure_space(this);

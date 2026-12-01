@@ -706,16 +706,19 @@ enum ExternalPointerTag : uint16_t {
   kFirstEmbedderDataTag,
   kLastEmbedderDataTag = kFirstEmbedderDataTag + V8_EMBEDDER_DATA_TAG_COUNT - 1,
 
+  // External pointers using these tags may live in read-only objects (e.g. via
+  // read-only promotion), see IsMaybeReadOnlyExternalPointerType.
+  kFirstMaybeReadOnlyExternalPointerTag,
+
   // Placeholders for pointers store in v8::External.
-  kFirstExternalTypeTag,
+  kFirstExternalTypeTag = kFirstMaybeReadOnlyExternalPointerTag,
   kLastExternalTypeTag =
       kFirstExternalTypeTag + V8_EXTERNAL_POINTER_TAG_COUNT - 1,
   // This tag is used when a fast-api callback as a parameter of type
   // `kPointer`. The V8 fast API is only able to use this generic tag, and is
   // therefore not supposed to be used in Chrome.
   kFastApiExternalTypeTag = kLastExternalTypeTag,
-  kFirstMaybeReadOnlyExternalPointerTag,
-  kFunctionTemplateInfoCallbackTag = kFirstMaybeReadOnlyExternalPointerTag,
+  kFunctionTemplateInfoCallbackTag,
   kAccessorInfoGetterTag,
   kAccessorInfoSetterTag,
 
@@ -935,13 +938,6 @@ constexpr bool kBuiltinCodeObjectsLiveInTrustedSpace = false;
 constexpr bool kAllCodeObjectsLiveInTrustedSpace =
     kRuntimeGeneratedCodeObjectsLiveInTrustedSpace &&
     kBuiltinCodeObjectsLiveInTrustedSpace;
-
-// {obj} must be the raw tagged pointer representation of a HeapObject
-// that's guaranteed to never be in ReadOnlySpace.
-V8_DEPRECATED(
-    "Use GetCurrentIsolate() instead, which is guaranteed to return the same "
-    "isolate since https://crrev.com/c/6458560.")
-V8_EXPORT internal::Isolate* IsolateFromNeverReadOnlySpaceObject(Address obj);
 
 // Returns if we need to throw when an error occurs. This infers the language
 // mode based on the current context and the closure. This returns true if the

@@ -242,6 +242,7 @@
   'WasmMetricsTest.*': [SKIP],
   'WasmSerialization*': [SKIP],
   'WasmSharedEngineTest.*': [SKIP],
+  'WasmStackCheckWraparoundTest.*': [SKIP],
   'WasmStackTest.*': [SKIP],
   'WasmTrapPositionTest.*': [SKIP],
   'HeapProfilerTest.HeapSnapshotWithWasmInstance': [SKIP],
@@ -1126,9 +1127,11 @@
   # Requires test-only sync points.
   'BackgroundMergeTest.GCDuringMerge': [SKIP],
   'ConcurrentMarkingTest.WeakTableOnStackDuringConcurrentMarkingIsStrongified': [SKIP],
+  'EmbedderRootsHandlerTest.YoungGC_ParallelResetRootSurvivingSharedWrappableAcrossWorlds': [SKIP],
   'MergeDeserializedCodeTest.ConcurrentLazyCompileAfterRecordScopeInfos': [SKIP],
   'MergeDeserializedCodeTest.ConcurrentLazyCompileDuringTryGetScopeInfoForMerge': [SKIP],
   'MergeDeserializedCodeTest.ConcurrentScopeInfoMutationDuringCodeCacheSerialization': [SKIP],
+  'MergeDeserializedCodeTest.RecordScopeInfosDoesNotRaceStartPosition': [SKIP],
 }],  # not test_only_sync_points
 
 ##############################################################################

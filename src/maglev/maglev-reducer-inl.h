@@ -1637,6 +1637,11 @@ template <typename BaseT>
 ValueNode* MaglevReducer<BaseT>::TryGetInt32(ValueNode* value) {
   if (value->is_int32()) return value;
 
+  if (value->Is<ChangeInt32ToFloat64>() ||
+      value->Is<ChangeInt32ToHoleyFloat64>()) {
+    return value->input_node(0);
+  }
+
   if (auto cst = TryGetInt32Constant(value)) {
     return graph()->GetInt32Constant(cst.value());
   }
@@ -1986,7 +1991,10 @@ ReduceResult MaglevReducer<BaseT>::GetFloat64ForToNumber(
       // become the canonical float64_alternative if they are a known number
       // (and therefore not oddball).
       DCHECK(NodeTypeIs(narrowed_input_type, NodeType::kNumberOrOddball));
-      return BuildNumberOrOddballToFloat64(value, narrowed_input_type);
+      // NumberOrOddball conversions always accept all numbers, so keep kNumber
+      // in assumed_input_type even if known_type narrowed it out.
+      return BuildNumberOrOddballToFloat64(
+          value, UnionType(narrowed_input_type, NodeType::kNumber));
     }
     case ValueRepresentation::kInt32:
       return set_float64_alternative(
@@ -2075,7 +2083,10 @@ ReduceResult MaglevReducer<BaseT>::GetHoleyFloat64ForToNumber(
     }
     if (!NodeTypeIs(narrowed_input_type, NodeType::kNumber)) {
       DCHECK(NodeTypeIs(narrowed_input_type, NodeType::kNumberOrOddball));
-      return BuildNumberOrOddballToHoleyFloat64(value, narrowed_input_type);
+      // NumberOrOddball conversions always accept all numbers, so keep kNumber
+      // in assumed_input_type even if known_type narrowed it out.
+      return BuildNumberOrOddballToHoleyFloat64(
+          value, UnionType(narrowed_input_type, NodeType::kNumber));
     }
   }
 
@@ -2476,15 +2487,15 @@ ReduceResult MaglevReducer<BaseT>::BuildCheckValueByReference(
     return EmitUnconditionalDeopt(reason);
   }
   RETURN_IF_ABORT(AddNewNode<CheckValue>({node}, ref, reason));
-  SetKnownValue(node, ref, StaticTypeForConstant(broker(), ref));
+  SetKnownValue(node, ref);
 
   return ReduceResult::Done();
 }
 
 template <typename BaseT>
-void MaglevReducer<BaseT>::SetKnownValue(ValueNode* node,
-                                         compiler::ObjectRef ref,
-                                         NodeType new_node_type) {
+void MaglevReducer<BaseT>::SetKnownValue(
+    ValueNode* node, compiler::ObjectRef ref,
+    std::optional<NodeType> new_node_type) {
   DCHECK(!node->Is<HeapConstant>());
   DCHECK(!node->Is<RootConstant>());
   DCHECK(!ref.IsString() || ref.IsInternalizedString());
@@ -2493,16 +2504,19 @@ void MaglevReducer<BaseT>::SetKnownValue(ValueNode* node,
   // checks would otherwise overwrite checked_value).
   if (IsConstantNode(node->Unwrap()->opcode())) return;
   NodeInfo* known_info = GetOrCreateInfoFor(node);
+  ValueNode* constant = GetConstant(ref);
+  NodeType constant_type = constant->GetStaticType(broker());
+  NodeType type = new_node_type.value_or(constant_type);
   // ref type should be compatible with type.
-  DCHECK(NodeTypeIs(StaticTypeForConstant(broker(), ref), new_node_type));
+  DCHECK(NodeTypeIs(constant_type, type));
   if (ref.IsHeapObject()) {
     DCHECK(IsInstanceOfNodeType(ref.AsHeapObject().map(broker()),
                                 known_info->type(), broker()));
   } else {
     DCHECK(NodeTypeCanBe(known_info->type(), NodeType::kSmi));
   }
-  known_info->IntersectType(new_node_type);
-  known_info->alternative().set_checked_value(GetConstant(ref));
+  known_info->IntersectType(type);
+  known_info->alternative().set_checked_value(constant);
 }
 
 template <typename BaseT>
@@ -3420,6 +3434,7 @@ ReduceResult MaglevReducer<BaseT>::BuildNumberOrOddballToFloat64(
 template <typename BaseT>
 ReduceResult MaglevReducer<BaseT>::BuildNumberOrOddballToHoleyFloat64(
     ValueNode* node, NodeType assumed_input_type) {
+  DCHECK(NodeTypeIs(NodeType::kNumber, assumed_input_type));
   DCHECK(!NodeTypeIs(assumed_input_type, NodeType::kNumber));
   EnsureTypeResult ensure_res =
       known_node_aspects().EnsureType(broker(), node, assumed_input_type);
@@ -4162,6 +4177,40 @@ MaglevReducer<BaseT>::TryFoldFloat64BinaryOperationForToNumber(
 }
 
 template <typename BaseT>
+MaybeReduceResult MaglevReducer<BaseT>::TryFoldInt32Min(ValueNode* lhs,
+                                                        ValueNode* rhs) {
+  DCHECK(ValueRepresentationIs(lhs->value_representation(),
+                               ValueRepresentation::kInt32));
+  DCHECK(ValueRepresentationIs(rhs->value_representation(),
+                               ValueRepresentation::kInt32));
+  if (lhs == rhs) return lhs;
+
+  std::optional<int32_t> lhs_const = TryGetInt32Constant(lhs);
+  std::optional<int32_t> rhs_const = TryGetInt32Constant(rhs);
+  if (lhs_const && rhs_const) {
+    return GetInt32Constant(std::min(*lhs_const, *rhs_const));
+  }
+  return {};
+}
+
+template <typename BaseT>
+MaybeReduceResult MaglevReducer<BaseT>::TryFoldInt32Max(ValueNode* lhs,
+                                                        ValueNode* rhs) {
+  DCHECK(ValueRepresentationIs(lhs->value_representation(),
+                               ValueRepresentation::kInt32));
+  DCHECK(ValueRepresentationIs(rhs->value_representation(),
+                               ValueRepresentation::kInt32));
+  if (lhs == rhs) return lhs;
+
+  std::optional<int32_t> lhs_const = TryGetInt32Constant(lhs);
+  std::optional<int32_t> rhs_const = TryGetInt32Constant(rhs);
+  if (lhs_const && rhs_const) {
+    return GetInt32Constant(std::max(*lhs_const, *rhs_const));
+  }
+  return {};
+}
+
+template <typename BaseT>
 MaybeReduceResult MaglevReducer<BaseT>::TryFoldFloat64Min(ValueNode* lhs,
                                                           ValueNode* rhs) {
   // lhs and rhs need to be already converted to Float64. Otherwise
@@ -4721,30 +4770,22 @@ BranchResult MaglevReducer<BaseT>::BuildBranchIfReferenceEqual(
 
 template <typename BaseT>
 ReduceResult MaglevReducer<BaseT>::BuildInt32Max(ValueNode* a, ValueNode* b) {
-  if (auto cl = TryGetInt32Constant(a)) {
-    if (auto cr = TryGetInt32Constant(b)) {
-      return GetInt32Constant(std::max(*cl, *cr));
-    }
-  }
-  return SelectInt32(
-      [&](auto& branch) -> BranchResult {
-        return BuildBranchIfInt32LessThan(branch, &a, &b);
-      },
-      [&]() -> ReduceResult { return b; }, [&]() -> ReduceResult { return a; });
+  ValueNode* lhs;
+  GET_VALUE_OR_ABORT(lhs, GetInt32(a));
+  ValueNode* rhs;
+  GET_VALUE_OR_ABORT(rhs, GetInt32(b));
+  RETURN_IF_DONE(TryFoldInt32Max(lhs, rhs));
+  return AddNewNodeNoInputConversion<Int32Max>({lhs, rhs});
 }
 
 template <typename BaseT>
 ReduceResult MaglevReducer<BaseT>::BuildInt32Min(ValueNode* a, ValueNode* b) {
-  if (auto cl = TryGetInt32Constant(a)) {
-    if (auto cr = TryGetInt32Constant(b)) {
-      return GetInt32Constant(std::min(*cl, *cr));
-    }
-  }
-  return SelectInt32(
-      [&](auto& branch) -> BranchResult {
-        return BuildBranchIfInt32LessThan(branch, &a, &b);
-      },
-      [&]() -> ReduceResult { return a; }, [&]() -> ReduceResult { return b; });
+  ValueNode* lhs;
+  GET_VALUE_OR_ABORT(lhs, GetInt32(a));
+  ValueNode* rhs;
+  GET_VALUE_OR_ABORT(rhs, GetInt32(b));
+  RETURN_IF_DONE(TryFoldInt32Min(lhs, rhs));
+  return AddNewNodeNoInputConversion<Int32Min>({lhs, rhs});
 }
 
 template <typename BaseT>
@@ -4852,12 +4893,12 @@ template <typename BaseT>
 template <typename Int32Binop, typename Float64Binop>
 MaybeReduceResult MaglevReducer<BaseT>::TryReduceMathMinMax(
     CallArguments& args, Int32Binop&& int32_case, Float64Binop&& float64_case) {
+  auto is_int32_or_smi = [&](ValueNode* arg) {
+    return TryGetInt32(arg) != nullptr || CheckType(arg, NodeType::kSmi);
+  };
   bool all_args_are_int32_or_smi = true;
   for (size_t i = 0; i < args.count(); ++i) {
-    ValueNode* arg = args[i];
-    if (GetType(arg) != NodeType::kSmi &&
-        arg->properties().value_representation() !=
-            ValueRepresentation::kInt32) {
+    if (!is_int32_or_smi(args[i])) {
       all_args_are_int32_or_smi = false;
       break;
     }
@@ -7612,8 +7653,7 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceStringPrototypeSubstr(
   GET_VALUE_OR_ABORT(length, BuildLoadStringLength(receiver));
   ValueNode* zero = GetInt32Constant(0);
 
-  // Select, BuildInt32Max and BuildInt32Min produce tagged Phis that may hold
-  // non-Smi int32 values.
+  // Select produces tagged Phis that may hold non-Smi int32 values.
   auto to_int32 = [&](ValueNode* v) -> ReduceResult {
     return GetInt32(v, /*can_be_heap_number=*/true);
   };
@@ -7665,7 +7705,6 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceStringPrototypeSubstr(
                 ValueNode* clamped_len;
                 GET_VALUE_OR_ABORT(clamped_len,
                                    BuildInt32Max(sub_length, zero));
-                GET_VALUE_OR_ABORT(clamped_len, to_int32(clamped_len));
                 if (clamped_len == zero) return init_start;
                 if (init_start == zero) {
                   return BuildInt32Min(clamped_len, length);
@@ -7676,7 +7715,6 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceStringPrototypeSubstr(
                 ValueNode* result_len;
                 GET_VALUE_OR_ABORT(result_len,
                                    BuildInt32Min(clamped_len, remaining));
-                GET_VALUE_OR_ABORT(result_len, to_int32(result_len));
                 return AddNewNode<Int32Add>({init_start, result_len});
               }));
   GET_VALUE_OR_ABORT(to, to_int32(to));

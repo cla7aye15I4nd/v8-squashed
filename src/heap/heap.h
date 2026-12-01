@@ -637,7 +637,8 @@ class Heap final {
 #endif  // DEBUG
 
   void RecordStats(HeapStats* stats);
-  V8_EXPORT_PRIVATE void ReportStatsAsCrashKeys(const HeapStats& heap_stats);
+  V8_EXPORT_PRIVATE static void ReportStatsAsCrashKeys(
+      const HeapStats& heap_stats);
 
   bool MeasureMemory(std::unique_ptr<v8::MeasureMemoryDelegate> delegate,
                      v8::MeasureMemoryExecution execution);
@@ -712,8 +713,9 @@ class Heap final {
   // Initialization. ===========================================================
   // ===========================================================================
 
+  // Configures the heap, creating a default CppHeap if `cpp_heap` is null.
   void ConfigureHeap(const v8::ResourceConstraints& constraints,
-                     v8::CppHeap& cpp_heap);
+                     std::unique_ptr<v8::CppHeap> cpp_heap);
   void ConfigureHeapDefault();
 
   // Prepares the heap, setting up for deserialization.
@@ -1182,6 +1184,7 @@ class Heap final {
   // ===========================================================================
 
   v8::CppHeap* cpp_heap() const { return cpp_heap_; }
+  v8::CppHeap* v8_cpp_heap() const { return cpp_heap_; }
 
   // Returns the isolate that the CppHeap which allocated the cppgc object
   // `object` is attached to, or null once it's detached (e.g. in its final GC

@@ -738,9 +738,10 @@ if (v8_enable_external_code_space == "") {
 if (v8_enable_sparkplug == "") {
   v8_enable_sparkplug = !v8_jitless
 }
-v8_enable_sparkplug_plus = v8_enable_sparkplug && (v8_current_cpu == "x64" ||
-                                                   v8_current_cpu == "arm64" ||
-                                                   v8_current_cpu == "loong64")
+v8_enable_sparkplug_plus =
+    v8_enable_sparkplug &&
+    (v8_current_cpu == "x64" || v8_current_cpu == "arm64" ||
+     v8_current_cpu == "loong64" || v8_current_cpu == "riscv64")
 if (v8_enable_maglev == "") {
   v8_enable_maglev =
       v8_enable_turbofan &&
@@ -8809,8 +8810,10 @@ group("gn_all") {
   ]
 
   # Redline, an experimental coverage-guided JavaScript fuzzer, uses POSIX
-  # APIs. Only standalone V8 builds it: Chromium does not need it.
-  if (is_linux && !build_with_chromium) {
+  # APIs. Only builds that opt in with v8_build_redline build it.
+  if (v8_build_redline) {
+    assert(is_linux, "v8_build_redline requires a Linux build")
+    assert(!build_with_chromium, "v8_build_redline is for standalone V8 only")
     deps += [ "experimental/redline" ]
   }
 

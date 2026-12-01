@@ -894,8 +894,11 @@ void MaglevPhiRepresentationSelector::UntagBackedgePhiInput(
 
   DCHECK_EQ(input_phi->value_representation(), ValueRepresentation::kTagged);
 
-  eager_deopt_frame_ =
-      phi->merge_state()->AsLoopHeader()->backedge_deopt_frame();
+  BasicBlock* backedge = phi->predecessor_at(input_index);
+  eager_deopt_frame_ = &backedge->control_node()
+                            ->Cast<JumpLoop>()
+                            ->eager_deopt_info()
+                            ->top_frame();
   switch (repr) {
     case ValueRepresentation::kInt32: {
       if (NodeTypeIs(phi->type(), NodeType::kSmi)) {
@@ -906,12 +909,12 @@ void MaglevPhiRepresentationSelector::UntagBackedgePhiInput(
         // that an UnsafeSmiUntag should be enough.
         phi->change_input(
             input_index, AddNewNodeNoInputConversionAtBlockEnd<CheckedSmiUntag>(
-                             phi->predecessor_at(input_index), {input_phi}));
+                             backedge, {input_phi}));
       } else {
         phi->change_input(
             input_index,
             AddNewNodeNoInputConversionAtBlockEnd<CheckedNumberToInt32>(
-                phi->predecessor_at(input_index), {input_phi}));
+                backedge, {input_phi}));
       }
       break;
     }
@@ -919,15 +922,14 @@ void MaglevPhiRepresentationSelector::UntagBackedgePhiInput(
       phi->change_input(
           input_index,
           AddNewNodeNoInputConversionAtBlockEnd<CheckedNumberToFloat64>(
-              phi->predecessor_at(input_index), {input_phi}));
+              backedge, {input_phi}));
       break;
     }
     case ValueRepresentation::kHoleyFloat64: {
-      phi->change_input(input_index,
-                        AddNewNodeNoInputConversionAtBlockEnd<
-                            CheckedNumberOrOddballToHoleyFloat64>(
-                            phi->predecessor_at(input_index), {input_phi},
-                            NodeType::kNumberOrUndefined));
+      phi->change_input(input_index, AddNewNodeNoInputConversionAtBlockEnd<
+                                         CheckedNumberOrOddballToHoleyFloat64>(
+                                         backedge, {input_phi},
+                                         NodeType::kNumberOrUndefined));
       break;
     }
     case ValueRepresentation::kTagged:
@@ -1385,6 +1387,21 @@ ProcessResult MaglevPhiRepresentationSelector::UpdateNodePhiInput(
 ProcessResult MaglevPhiRepresentationSelector::UpdateNodePhiInput(
     AssumeType* node, Phi* phi, int input_index, const ProcessingState* state) {
   DCHECK_EQ(input_index, 0);
+  if (!phi->is_tagged()) {
+    // Untagging erases Smi vs. HeapNumber representation (a HeapNumber value
+    // can later canonicalize to a Smi on re-tagging), so any tagged-era type
+    // admitting HeapNumber must also admit Smi.
+    // TODO(496266449): Remove once `kTagged` is split into `kTaggedSigned` and
+    // `kTaggedPointer` and Smi vs. HeapNumber is moved out of NodeType.
+    NodeType asserted = node->asserted_type();
+    if (NodeTypeCanBe(asserted, NodeType::kHeapNumber)) {
+      asserted = UnionType(asserted, NodeType::kSmi);
+      if (NodeTypeIs(phi->GetStaticType(graph_->broker()), asserted)) {
+        return ProcessResult::kRemove;
+      }
+      node->set_asserted_type(asserted);
+    }
+  }
   return ProcessResult::kContinue;
 }
 

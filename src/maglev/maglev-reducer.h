@@ -1768,6 +1768,8 @@ class MaglevReducer {
   MaybeReduceResult TryFoldFloat64BinaryOperationForToNumber(
       NodeType assumed_input_type, ValueNode* left, double cst_right);
 
+  MaybeReduceResult TryFoldInt32Min(ValueNode* left, ValueNode* right);
+  MaybeReduceResult TryFoldInt32Max(ValueNode* left, ValueNode* right);
   MaybeReduceResult TryFoldFloat64Min(ValueNode* left, ValueNode* right);
   MaybeReduceResult TryFoldFloat64Max(ValueNode* left, ValueNode* right);
 
@@ -1883,7 +1885,7 @@ class MaglevReducer {
   }
 
   void SetKnownValue(ValueNode* node, compiler::ObjectRef constant,
-                     NodeType new_node_type);
+                     std::optional<NodeType> new_node_type = std::nullopt);
 
   Zone* zone() const { return zone_; }
   Graph* graph() const { return graph_; }

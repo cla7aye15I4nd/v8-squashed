@@ -4169,26 +4169,9 @@ class TurboshaftGraphBuildingInterface
     uint32_t delta = static_cast<uint32_t>(input_sig->parameters().size() -
                                            output_sig->parameters().size());
 
-    // Allocate and initialize the new continuation.
-    compiler::turboshaft::Uninitialized<WasmContinuationObject>
-        uninitialized_cont = __ template Allocate<WasmContinuationObject>(
-            WasmContinuationObject::kSize, AllocationType::kYoung,
-            AllocationAlignment::kTaggedAligned);
-    V<WasmStackObject> stack_obj =
-        __ Load(input_cont.op, LoadOp::Kind::TaggedBase(),
-                MemoryRepresentation::TaggedPointer(),
-                offsetof(WasmContinuationObject, stack_obj_));
-    V<Map> map = __ RootConstant<RootIndex::kWasmContinuationObjectMap>();
-    __ InitializeField(uninitialized_cont,
-                       AccessBuilder::ForMap(compiler::kNoWriteBarrier), map);
-    compiler::FieldAccess access = {
-        compiler::kTaggedBase,    offsetof(WasmContinuationObject, stack_obj_),
-        Handle<Name>(),           compiler::OptionalMapRef(),
-        compiler::Type::Object(), MachineType::TaggedPointer(),
-        kNoWriteBarrier,          "StackObj"};
-    __ InitializeField(uninitialized_cont, access, stack_obj);
-    V<WasmContinuationObject> cont =
-        __ FinishInitialization(std::move(uninitialized_cont));
+    // Allocate and initialize the new continuation from the validated
+    // out-of-sandbox StackMemory* (avoiding an in-sandbox double-fetch).
+    V<WasmContinuationObject> cont = AllocateContinuationObject(stack);
 
     // Update the StackMemory state and store the bound arguments.
     auto sig = FixedSizeSignature<MachineType>::Params(
@@ -4409,7 +4392,7 @@ class TurboshaftGraphBuildingInterface
         decoder->module_->signature(con_imm.cont_type->contfun_typeindex());
     DCHECK_GT(sig->parameters().size(), 0);
 
-    V<WasmContinuationObject> cont = AllocateContinuation(decoder);
+    V<WasmContinuationObject> cont = AllocateContinuation();
 
     V<WordPtr> arg_buffer = __ Load(stack, LoadOp::Kind::RawAligned(),
                                     MemoryRepresentation::UintPtr(),
@@ -4428,13 +4411,6 @@ class TurboshaftGraphBuildingInterface
       }
     });
 
-    V<TrustedFixedArray> instance_tags =
-        LOAD_IMMUTABLE_PROTECTED_INSTANCE_FIELD(
-            instance_cache_.trusted_instance_data(), TagsTable,
-            TrustedFixedArray);
-    auto wanted_tag = V<WasmExceptionTag>::Cast(
-        __ LoadTrustedFixedArrayElement(instance_tags, tag_imm.index));
-
     const ContType* return_cont_type =
         decoder->module_->cont_type(sig->parameters().back().ref_index());
     const FunctionSig* return_sig =
@@ -4450,7 +4426,7 @@ class TurboshaftGraphBuildingInterface
 
     CallBuiltinThroughJumptable<BuiltinCallDescriptor::WasmFXSwitch>(
         decoder, native_context,
-        {wanted_tag, cont, stack, result_buffer,
+        {__ WordPtrConstant(tag_imm.index), cont, stack, result_buffer,
          __ RelocatableWasmCanonicalSignatureId(return_csig_index.index)},
         CheckForException::kCatchInThisFrame);
     // Keep the continuation object alive to ensure that the external stack
@@ -4474,22 +4450,50 @@ class TurboshaftGraphBuildingInterface
     return MemoryRepresentation::FromMachineType(type.machine_type());
   }
 
-  V<WasmContinuationObject> AllocateContinuation(FullDecoder* decoder) {
+  V<WasmContinuationObject> AllocateContinuationObject(
+      OptionalV<WordPtr> stack = {}) {
+    AllocationType allocation_type = v8_flags.single_generation
+                                         ? AllocationType::kOld
+                                         : AllocationType::kYoung;
     compiler::turboshaft::Uninitialized<WasmContinuationObject>
         uninitialized_cont = __ template Allocate<WasmContinuationObject>(
-            WasmContinuationObject::kSize, AllocationType::kYoung,
+            WasmContinuationObject::kSize, allocation_type,
             AllocationAlignment::kTaggedAligned);
     V<Map> map = __ RootConstant<RootIndex::kWasmContinuationObjectMap>();
     __ InitializeField(uninitialized_cont,
                        AccessBuilder::ForMap(compiler::kNoWriteBarrier), map);
-    // The {stack_obj_} field is initialized properly in the
-    // {suspend_wasmfx_stack} or {switch_wasmfx_stack} C call.
-    __ InitializeField(uninitialized_cont,
-                       AccessBuilder::ForJSObjectOffset(
-                           offsetof(WasmContinuationObject, stack_obj_),
-                           compiler::kNoWriteBarrier),
-                       __ RootConstant(RootIndex::kUndefinedValue));
+    // Load {stack_obj_} from the trusted StackMemory* after {Allocate}, so no
+    // Tagged reference is held live across a slow-path allocation GC (which
+    // updates {StackMemory::stack_obj_} in place) while still allowing
+    // MemoryOptimizationReducer to fold away the young-allocation barrier.
+    V<WordPtr> resolved_stack =
+        stack.has_value()
+            ? stack.value()
+            : __ Load(__ IsolateField(IsolateFieldId::kActiveStack),
+                      LoadOp::Kind::RawAligned(),
+                      MemoryRepresentation::UintPtr());
+    V<WasmStackObject> stack_obj =
+        __ Load(resolved_stack, LoadOp::Kind::RawAligned(),
+                MemoryRepresentation::UncompressedTaggedPointer(),
+                StackMemory::stack_obj_offset());
+    compiler::FieldAccess access = {
+        compiler::kTaggedBase,
+        offsetof(WasmContinuationObject, stack_obj_),
+        Handle<Name>(),
+        compiler::OptionalMapRef(),
+        compiler::Type::OtherInternal(),
+        MachineType::TaggedPointer(),
+        compiler::kPointerWriteBarrier,
+        "StackObj"};
+    __ InitializeField(uninitialized_cont, access, stack_obj);
     return __ FinishInitialization(std::move(uninitialized_cont));
+  }
+
+  // Allocates a continuation object for the currently active stack, which is
+  // about to be suspended (by {suspend} or {switch}). Every off-central
+  // StackMemory has a non-null {stack_obj_} when --wasm-wasmfx is enabled.
+  V<WasmContinuationObject> AllocateContinuation() {
+    return AllocateContinuationObject();
   }
 
   void Suspend(FullDecoder* decoder, const TagIndexImmediate& imm,
@@ -4506,13 +4510,7 @@ class TurboshaftGraphBuildingInterface
     // Reserve a stack buffer, move the tag params there and pass it to the
     // target stack.
     const FunctionSig* sig = imm.tag->sig;
-    V<TrustedFixedArray> instance_tags =
-        LOAD_IMMUTABLE_PROTECTED_INSTANCE_FIELD(
-            instance_cache_.trusted_instance_data(), TagsTable,
-            TrustedFixedArray);
-    auto wanted_tag = V<WasmExceptionTag>::Cast(
-        __ LoadTrustedFixedArrayElement(instance_tags, imm.index));
-    V<WasmContinuationObject> cont = AllocateContinuation(decoder);
+    V<WasmContinuationObject> cont = AllocateContinuation();
 
     auto [arg_size, arg_alignment] =
         GetBufferSizeAndAlignmentFor(sig->parameters());
@@ -4529,7 +4527,8 @@ class TurboshaftGraphBuildingInterface
                       MemoryRepresentationOffHeap(args[index].type), offset);
     });
     CallBuiltinThroughJumptable<BuiltinCallDescriptor::WasmFXSuspend>(
-        decoder, native_context, {wanted_tag, cont, arg_buffer},
+        decoder, native_context,
+        {__ WordPtrConstant(imm.index), cont, arg_buffer},
         CheckForException::kCatchInThisFrame);
 
     // Unpack tag returns.
@@ -9261,24 +9260,28 @@ class TurboshaftGraphBuildingInterface
 
     // If this is eager streaming compilation, the inlinee might not have been
     // validated yet, so do that now.
-    if (V8_UNLIKELY(validate_inlinees_ == kMustValidate) &&
-        ValidateFunctionBody(decoder->zone_, decoder->enabled_,
-                             decoder->module_, decoder->detected_, inlinee_body)
-            .failed()) {
-      // At this point we cannot easily raise a compilation error any more.
-      // Since this situation is highly unlikely though, we just ignore this
-      // inlinee, emit a regular call, and move on. The same validation error
-      // will be triggered again when actually compiling the invalid function.
-      V<WordPtr> callee =
-          __ RelocatableConstant(func_index, RelocInfo::WASM_CALL);
-      V<WasmTrustedInstanceData> instance_data =
-          instance_cache_.trusted_instance_data();
-      if (is_tail_call) {
-        BuildWasmMaybeReturnCall(decoder, sig, callee, instance_data, args);
-      } else {
-        BuildWasmCall(decoder, sig, callee, instance_data, args, returns);
+    if (V8_UNLIKELY(validate_inlinees_ == kMustValidate)) {
+      FunctionBodyHints hints;
+      if (ValidateFunctionBody(decoder->zone_, decoder->enabled_,
+                               decoder->module_, decoder->detected_,
+                               inlinee_body, &hints)
+              .failed()) {
+        // At this point we cannot easily raise a compilation error any more.
+        // Since this situation is highly unlikely though, we just ignore this
+        // inlinee, emit a regular call, and move on. The same validation error
+        // will be triggered again when actually compiling the invalid function.
+        V<WordPtr> callee =
+            __ RelocatableConstant(func_index, RelocInfo::WASM_CALL);
+        V<WasmTrustedInstanceData> instance_data =
+            instance_cache_.trusted_instance_data();
+        if (is_tail_call) {
+          BuildWasmMaybeReturnCall(decoder, sig, callee, instance_data, args);
+        } else {
+          BuildWasmCall(decoder, sig, callee, instance_data, args, returns);
+        }
+        return;
       }
-      return;
+      inlinee.set_hints(hints);
     }
 
     BlockPhis fresh_return_phis(decoder->zone_);
@@ -9366,9 +9369,16 @@ class TurboshaftGraphBuildingInterface
       inlinee_decoder.interface().set_no_liftoff_inlining_budget(
           no_liftoff_inlining_budget_);
     }
+    OpIndex caller_origin = __ current_operation_origin();
+    DCHECK_EQ(caller_origin,
+              WasmPositionToOpIndex(decoder->position(), inlining_id_));
     inlinee_decoder.Decode();
     // The function was already validated, so decoding cannot fail.
     DCHECK(inlinee_decoder.ok());
+    // Restore the caller's origin so post-inlining operations (exception
+    // forwarding, return phis, subsequent polymorphic checks, and non-inlined
+    // slow paths) are attributed to the caller rather than the inlinee's end.
+    __ SetCurrentOrigin(caller_origin);
 
     DCHECK_IMPLIES(!is_tail_call && inlinee_mode == kInlinedWithCatch,
                    inlinee_return_phis != nullptr);
