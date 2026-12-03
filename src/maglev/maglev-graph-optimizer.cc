@@ -261,9 +261,6 @@ Subgraph<MaglevGraphOptimizer>::Subgraph(
       stashed_nodes_at_end_(zone_) {
   reducer_->active_subgraph_ = this;
   if (parent_ == nullptr) {
-    DCHECK_IMPLIES(
-        reducer_->HasPendingSplice(),
-        reducer_->new_nodes_at_.empty() && reducer_->new_nodes_at_end_.empty());
     std::swap(stashed_nodes_at_, reducer_->new_nodes_at_);
     std::swap(stashed_nodes_at_end_, reducer_->new_nodes_at_end_);
   } else {
@@ -357,9 +354,8 @@ Subgraph<MaglevGraphOptimizer>::~Subgraph() {
     DCHECK(reducer_->new_nodes_at_end_.empty());
     std::swap(stashed_nodes_at_, reducer_->new_nodes_at_);
     std::swap(stashed_nodes_at_end_, reducer_->new_nodes_at_end_);
-    if (!is_empty) {
-      reducer_->FlushNodesToBlock();
-    }
+    // Defer flushing to PostProcessBasicBlock so NodeMultiProcessor can forward
+    // pre-splice nodes first.
   }
 }
 
@@ -573,6 +569,7 @@ compiler::JSHeapBroker* MaglevGraphOptimizer::broker() const {
 
 std::optional<Range> MaglevGraphOptimizer::GetRange(ValueNode* node) {
   if (!ranges_) return {};
+  node = node->UnwrapAliases();
   Range range = ranges_->Get(reducer_.current_block(), node);
   auto it = block_range_refinements_.find(node);
   if (it == block_range_refinements_.end()) return range;
@@ -584,6 +581,7 @@ void MaglevGraphOptimizer::RecordBoundsCheckRefinement(
     AssertCondition condition, ValueNode* index, ValueNode* length) {
   if (condition != AssertCondition::kUnsignedLessThan) return;
   if (!ranges_) return;
+  index = index->UnwrapAliases();
   if (IsConstantNode(index->opcode())) return;
   Range length_range = ranges_->Get(reducer_.current_block(), length);
   if (!length_range.IsInt32()) return;
@@ -3555,6 +3553,17 @@ ProcessResult MaglevGraphOptimizer::VisitFloat64SameValue(
       Object::SameNumberValue(left->get_scalar(), right->get_scalar())));
 }
 
+ProcessResult MaglevGraphOptimizer::VisitFloat64IsNan(
+    Float64IsNan* node, const ProcessingState& state) {
+  if (auto cst = reducer_.TryGetFloat64Constant(node->ValueInput().node(),
+                                                NodeType::kNumber)) {
+    bool is_nan = cst->is_nan();
+    return ReplaceWith(
+        reducer_.GetBooleanConstant(node->flip() ? !is_nan : is_nan));
+  }
+  return ProcessResult::kContinue;
+}
+
 ProcessResult MaglevGraphOptimizer::VisitFloat64ToBoolean(
     Float64ToBoolean* node, const ProcessingState& state) {
   if (auto cst = reducer_.TryGetFloat64Constant(node->input_node(0),
@@ -3935,6 +3944,17 @@ ProcessResult MaglevGraphOptimizer::VisitBranchIfRootConstant(
     FoldBranch(state.block(), node, match);
     return ProcessResult::kRevisit;
   }
+  if (node->root_index() == RootIndex::kTrueValue ||
+      node->root_index() == RootIndex::kFalseValue) {
+    if (auto* is_nan = input->TryCast<Float64IsNan>()) {
+      bool swap =
+          (node->root_index() == RootIndex::kFalseValue) != is_nan->flip();
+      node->change_input(0, is_nan->ValueInput().node()->UnwrapAliases());
+      node->OverwriteWith<BranchIfFloat64IsNan>();
+      if (swap) node->SwapTargets();
+      return ProcessResult::kRevisit;
+    }
+  }
   return ProcessResult::kContinue;
 }
 
@@ -4128,6 +4148,16 @@ ProcessResult MaglevGraphOptimizer::VisitBranchIfFloat64IsHole(
   if (auto cst = reducer_.TryGetHoleyFloat64Constant(
           node->input_node(0), NodeType::kNumberOrOddball)) {
     FoldBranch(state.block(), node, cst.value().is_undefined_or_hole_nan());
+    return ProcessResult::kRevisit;
+  }
+  return ProcessResult::kContinue;
+}
+
+ProcessResult MaglevGraphOptimizer::VisitBranchIfFloat64IsNan(
+    BranchIfFloat64IsNan* node, const ProcessingState& state) {
+  if (auto cst = reducer_.TryGetFloat64Constant(node->ConditionInput().node(),
+                                                NodeType::kNumber)) {
+    FoldBranch(state.block(), node, cst->is_nan());
     return ProcessResult::kRevisit;
   }
   return ProcessResult::kContinue;

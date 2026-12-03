@@ -381,6 +381,7 @@ v8_cluster_source_set("v8_unittests_sources") {
     "execution/hole-fuzzing-unittest.cc",
     "execution/lockers-unittest.cc",
     "execution/microtask-queue-unittest.cc",
+    "execution/stack-limit-unittest.cc",
     "execution/thread-termination-unittest.cc",
     "execution/threads-unittest.cc",
     "execution/unwinder-code-pages-unittest.cc",
@@ -639,6 +640,8 @@ v8_cluster_source_set("v8_unittests_sources") {
     "objects/concurrent-descriptor-array-unittest.cc",
     "objects/concurrent-transition-array-unittest.cc",
     "objects/descriptor-array-unittest.cc",
+    "sandbox/startup-snapshot-unittest.cc",  # Clashes with
+                                             # context-snapshot-unittest.cc.
     "wasm/deopt-fuzztest.cc",  # ref, refNull.
     "wasm/float32-cross-compiler-determinism-fuzztest.cc",
     "wasm/gc-unittest.cc",  # ref, refNull.

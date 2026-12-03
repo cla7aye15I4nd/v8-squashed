@@ -2911,6 +2911,9 @@ MaybeReduceResult MaglevGraphBuilder::TrySpecializeStoreContextCell(
 ReduceResult MaglevGraphBuilder::StoreAndCacheContextSlot(
     ValueNode* context, int index, ValueNode* value, ContextMode context_mode,
     compiler::ScopeInfoRef scope_info) {
+  // Normalize aliases so stores and LoopEffects::context_slot_written stay
+  // keyed on the underlying context.
+  context = context->UnwrapAliases();
   DCHECK_IMPLIES(context_mode == ContextMode::kHasContextCells,
                  scope_info.HasContextCells());
   VariableMode mode;
@@ -15208,6 +15211,12 @@ MaglevGraphBuilder::BranchResult MaglevGraphBuilder::BuildBranchIfRootConstant(
       }
       return builder.template Build<BranchIfIntPtrToBooleanTrue>(
           {node->Cast<IntPtrToBoolean>()->ValueInput().node()});
+    case Opcode::kFloat64IsNan:
+      if (node->Cast<Float64IsNan>()->flip()) {
+        builder.SwapTargets();
+      }
+      return builder.template Build<BranchIfFloat64IsNan>(
+          {node->Cast<Float64IsNan>()->ValueInput().node()});
     case Opcode::kFloat64ToBoolean:
       if (node->Cast<Float64ToBoolean>()->flip()) {
         builder.SwapTargets();

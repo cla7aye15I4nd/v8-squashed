@@ -98,16 +98,14 @@ void WriteBarrier::MarkingSlowFromCppHeapWrappable(
 #endif  // V8_COMPRESS_POINTERS
 
   if (object) {
-    CppHeap::From(heap->cpp_heap())->WriteBarrier(object);
+    heap->cpp_heap()->WriteBarrier(object);
   }
 }
 
 // static
 void WriteBarrier::GenerationalBarrierForCppHeapPointerSlow(
     Heap* heap, Tagged<CppHeapPointerWrapperObjectT> host, void* value) {
-  auto* cpp_heap = heap->cpp_heap();
-  v8::internal::CppHeap::From(cpp_heap)->RememberCrossHeapReferenceIfNeeded(
-      host, value);
+  heap->cpp_heap()->RememberCrossHeapReferenceIfNeeded(host, value);
 }
 
 void WriteBarrier::MarkingSlow(Tagged<InstructionStream> host,
@@ -364,15 +362,13 @@ int WriteBarrier::SharedFromCode(Isolate* isolate, Address raw_host,
 
 // static
 bool WriteBarrier::PageFlagsAreConsistent(Tagged<HeapObject> object) {
-  if (!v8_flags.sticky_mark_bits) {
-    BasePage* metadata = BasePage::FromHeapObject(Isolate::Current(), object);
-    MemoryChunk* chunk = MemoryChunk::FromHeapObject(object);
-    AllocationSpace identity = metadata->owner()->identity();
+  BasePage* metadata = BasePage::FromHeapObject(Isolate::Current(), object);
+  MemoryChunk* chunk = MemoryChunk::FromHeapObject(object);
+  AllocationSpace identity = metadata->owner()->identity();
 
-    // Generation consistency.
-    CHECK_EQ(identity == NEW_SPACE || identity == NEW_LO_SPACE,
-             chunk->InYoungGeneration());
-  }
+  // Generation consistency.
+  CHECK_EQ(identity == NEW_SPACE || identity == NEW_LO_SPACE,
+           chunk->InYoungGeneration());
   return true;
 }
 
@@ -413,13 +409,6 @@ void WriteBarrier::CombinedGenerationalAndSharedEphemeronBarrierSlow(
     DCHECK(!HeapLayout::InWritableSharedSpace(table));
     SharedHeapBarrierSlow(isolate, table, slot);
   }
-}
-
-// static
-void WriteBarrier::CombinedGenerationalAndSharedBarrierSlow(
-    Tagged<HeapObject> object, Address slot, Tagged<HeapObject> value) {
-  CombinedGenerationalAndSharedBarrierSlow(LocalHeap::Current(), object, slot,
-                                           value);
 }
 
 // static

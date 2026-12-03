@@ -98,6 +98,7 @@ class NodeInfo {
                                            ValueNode* new_alt) {
 #ifdef DEBUG
       if (old_alt == nullptr) return;
+      new_alt = new_alt->UnwrapAliases();
 
       if (kind == Kind::kCheckedValue) {
         // For checked_value, we only allow:
@@ -153,6 +154,7 @@ class NodeInfo {
     return store_[Kind::k##Name]->UnwrapAliases();                        \
   }                                                                       \
   ValueNode* set_##name(ValueNode* val) {                                 \
+    DCHECK_NOT_NULL(val);                                                 \
     DCHECK_EQ(val->value_representation(), ValueRepresentation::k##repr); \
     DCheckAlternativeOverwrite(Kind::k##Name, name(), val);               \
     return store_[Kind::k##Name] = val;                                   \
@@ -197,7 +199,12 @@ class NodeInfo {
 
     void MergeWith(const AlternativeNodes& other) {
       for (size_t i = 0; i < Kind::kNumberOfAlternatives; ++i) {
-        if (store_[i] && store_[i] != other.store_[i]) {
+        if (store_[i] == other.store_[i]) continue;
+        if (store_[i] && other.store_[i]) {
+          ValueNode* lhs = store_[i]->UnwrapAliases();
+          ValueNode* rhs = other.store_[i]->UnwrapAliases();
+          store_[i] = (lhs == rhs) ? lhs : nullptr;
+        } else {
           store_[i] = nullptr;
         }
       }
@@ -390,12 +397,11 @@ class KnownNodeAspects {
   // and available_expressions_ are dropped.
   Ptr CloneForLoopBackedge() const;
 
-  // Unwraps identities and single-input phis in the node-valued keys of the
-  // aspect maps (node_infos_ keys, loaded-property object keys and context-slot
-  // context keys), rebuilding them and combining node_infos entries whose keys
-  // collide afterwards. Used at loop headers to normalize the cached backedge
-  // KNA before merging it into the forward KNA.
-  void UnwrapIdentitiesAndPhisInKeys();
+  // Unwraps aliases in the node-valued keys of the surviving backedge caches
+  // (loaded-property object keys, keyed-property elements/index keys, and
+  // context-slot context keys). Used at loop headers to normalize the cached
+  // backedge KNA before merging it into the forward KNA.
+  V8_EXPORT_PRIVATE void UnwrapAliasesInKeys();
 
   // Rewrites references to replaced loop-header phis (keys and cached values)
   // in a peeled loop's saved backedge KNA before the old phis are overwritten
@@ -406,8 +412,8 @@ class KnownNodeAspects {
   // invalidated in the loop body, and similarly stable maps will have
   // dependencies installed. Unstable maps however might be invalidated by
   // calls, and we don't know about these until it's too late.
-  Ptr CloneForLoopHeader(bool optimistic_initial_state,
-                         LoopEffects* loop_effects) const;
+  V8_EXPORT_PRIVATE Ptr CloneForLoopHeader(bool optimistic_initial_state,
+                                           LoopEffects* loop_effects) const;
 
   void ClearUnstableNodeAspectsForStoreMap(StoreMap* node,
                                            bool is_tracing_enabled);
@@ -615,18 +621,11 @@ class KnownNodeAspects {
     }
   }
 
-  // Note: the returned `PropertyObjectMap&` reference is invalidated by
-  // subsequent insertions, erasures, merges, or `Clone()` on the outer
-  // `LoadedPropertyMap`.
-  PropertyObjectMap& GetLoadedPropertiesForKey(PropertyConstness constness,
-                                               PropertyKey key) {
-    LoadedPropertyMap& properties = constness == PropertyConstness::kConst
-                                        ? loaded_constant_properties_
-                                        : loaded_properties_;
-    // Try to get loaded_properties[key] if it already exists, otherwise
-    // construct loaded_properties[key] = PropertyObjectMap{pool}.
-    return properties.try_emplace(key, &pool_->property_object_pool)
-        .first->second;
+  void RecordLoadedProperty(PropertyConstness constness, PropertyKey key,
+                            ValueNode* object, ValueNode* value) {
+    object = object->UnwrapAliases();
+    value = value->UnwrapAliases();
+    GetLoadedPropertiesForKey(constness, key)[object] = value;
   }
 
   bool ClearLoadedPropertiesForKey(PropertyKey key) {
@@ -719,17 +718,18 @@ class KnownNodeAspects {
     SmallZoneVector<LoadedContextSlotsKey, 8> aliased_slots;
   };
 
-  void UpdateMayHaveAliasingContexts(compiler::JSHeapBroker* broker,
-                                     LocalIsolate* local_isolate,
-                                     ValueNode* context);
+  V8_EXPORT_PRIVATE void UpdateMayHaveAliasingContexts(
+      compiler::JSHeapBroker* broker, LocalIsolate* local_isolate,
+      ValueNode* context);
 
-  ContextStoreResult RecordContextSlotStore(Graph* graph, ValueNode* context,
-                                            int offset, ValueNode* value,
-                                            MaybeAssignedFlag assigned);
+  V8_EXPORT_PRIVATE ContextStoreResult
+  RecordContextSlotStore(Graph* graph, ValueNode* context, int offset,
+                         ValueNode* value, MaybeAssignedFlag assigned);
 
   // Returns the value in the cache if exists without adding a new cache entry.
   ValueNode* TryGetContextCachedValue(ValueNode* context, int offset,
                                       MaybeAssignedFlag assigned) {
+    context = context->UnwrapAliases();
     auto& map = (assigned == kMaybeAssigned) ? loaded_context_slots_
                                              : loaded_context_constants_;
     auto it = std::as_const(map).find({context, offset});
@@ -749,6 +749,7 @@ class KnownNodeAspects {
   // insertions, erasures, merges, or `Clone()` on the context cache map.
   ValueNode*& GetContextCachedValue(ValueNode* context, int offset,
                                     MaybeAssignedFlag assigned) {
+    context = context->UnwrapAliases();
     ValueNode*& cached_value =
         (assigned == kMaybeAssigned)
             ? loaded_context_slots_[{context, offset}]
@@ -760,6 +761,7 @@ class KnownNodeAspects {
   }
   bool HasContextCacheValue(ValueNode* context, int offset,
                             MaybeAssignedFlag assigned) const {
+    context = context->UnwrapAliases();
     return (assigned == kMaybeAssigned)
                ? loaded_context_slots_.contains({context, offset})
                : loaded_context_constants_.contains({context, offset});
@@ -952,6 +954,17 @@ class KnownNodeAspects {
   }
 
   KNAPool* pool_;
+  // Keys and values in the property and context caches are unwrapped with
+  // UnwrapAliases() on insert and lookup. Only RecordKnownProperty strips
+  // conversions too (Unwrap()); other writes keep conversions to preserve type
+  // checks (e.g. Smi vs. HeapNumber).
+  //
+  // A key can still turn into an alias later (e.g. when MergeDeadLoop
+  // collapses a loop Phi). Lookups just miss that old entry until
+  // UnwrapAliasesInKeys() re-keys the maps; for context slots, stale entries
+  // are also cleared on store and filtered at loop headers so they cannot
+  // expose outdated values.
+  //
   // Valid across side-effecting calls, as long as we install a dependency.
   LoadedPropertyMap loaded_constant_properties_;
   // Flushed after side-effecting calls.
@@ -997,13 +1010,27 @@ class KnownNodeAspects {
   KnownNodeAspects(const KnownNodeAspects& other, bool optimistic_initial_state,
                    LoopEffects* loop_effects);
 
+  // Note: the returned `PropertyObjectMap&` reference is invalidated by
+  // subsequent insertions, erasures, merges, or `Clone()` on the outer
+  // `LoadedPropertyMap`.
+  PropertyObjectMap& GetLoadedPropertiesForKey(PropertyConstness constness,
+                                               PropertyKey key) {
+    LoadedPropertyMap& properties = constness == PropertyConstness::kConst
+                                        ? loaded_constant_properties_
+                                        : loaded_properties_;
+    // Try to get loaded_properties[key] if it already exists, otherwise
+    // construct loaded_properties[key] = PropertyObjectMap{pool}.
+    return properties.try_emplace(key, &pool_->property_object_pool)
+        .first->second;
+  }
+
   ValueNode* TryFindLoadedProperty(const LoadedPropertyMap& properties,
                                    ValueNode* lookup_start_object,
                                    PropertyKey name) const {
     auto props_for_name = properties.find(name);
     if (props_for_name == properties.end()) return nullptr;
 
-    auto it = props_for_name->second.find(lookup_start_object);
+    auto it = props_for_name->second.find(lookup_start_object->UnwrapAliases());
     if (it == props_for_name->second.end()) return nullptr;
 
     return it->second->UnwrapAliases();

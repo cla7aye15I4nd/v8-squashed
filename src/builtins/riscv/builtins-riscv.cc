@@ -3388,6 +3388,13 @@ void Generate_WasmDebugBreakOrTrap(MacroAssembler* masm, DebugBreakKind kind) {
     // keep the landing pad and trap handling unified.
     __ MultiPush(WasmDebugBreakFrameConstants::kPushedGpRegs);
     __ MultiPushFPU(WasmDebugBreakFrameConstants::kPushedFpRegs);
+#if V8_ENABLE_SIMD128
+    // The vector registers are a separate register file from the FPU registers
+    // (kFPAliasing == AliasingKind::kIndependent), so they must be saved
+    // independently. SaveVectorRegisters only accesses vector registers if the
+    // hardware supports SIMD, reserving the same stack space in either case.
+    __ SaveVectorRegisters(WasmDebugBreakFrameConstants::kPushedSimd128Regs);
+#endif
 
     UseScratchRegisterScope temps(masm);
     Register scratch = temps.Acquire();
@@ -3416,6 +3423,10 @@ void Generate_WasmDebugBreakOrTrap(MacroAssembler* masm, DebugBreakKind kind) {
       __ CallRuntime(Runtime::kWasmDebugBreak, 0);
 
       // Restore registers.
+#if V8_ENABLE_SIMD128
+      __ RestoreVectorRegisters(
+          WasmDebugBreakFrameConstants::kPushedSimd128Regs);
+#endif
       __ MultiPopFPU(WasmDebugBreakFrameConstants::kPushedFpRegs);
       __ MultiPop(WasmDebugBreakFrameConstants::kPushedGpRegs);
     }
@@ -4404,7 +4415,7 @@ void Builtins::Generate_WasmFXSuspend(MacroAssembler* masm) {
   Register cont = WasmFXSuspendDescriptor::GetRegisterParameter(1);
   Register arg_buffer = WasmFXSuspendDescriptor::GetRegisterParameter(2);
   Label resume;
-  __ Push(arg_buffer, cont, kContextRegister);
+  __ Push(cont, kContextRegister);
   {
     FrameScope scope(masm, StackFrame::MANUAL);
     DCHECK(!AreAliased(kCArgRegs[4], cont, arg_buffer));
@@ -4422,7 +4433,7 @@ void Builtins::Generate_WasmFXSuspend(MacroAssembler* masm) {
   Register target_stack = kReturnRegister1;
   __ Move(target_stack, kReturnRegister0);
   cont = kReturnRegister0;
-  __ Pop(arg_buffer, cont, kContextRegister);
+  __ Pop(cont, kContextRegister);
 
   Label ok;
   __ Branch(&ok, ne, target_stack, Operand(zero_reg));
@@ -4432,7 +4443,7 @@ void Builtins::Generate_WasmFXSuspend(MacroAssembler* masm) {
 
   __ bind(&ok);
   DCHECK_EQ(cont, kReturnRegister0);
-  DCHECK(!AreAliased(scratch, arg_buffer, target_stack));
+  DCHECK_NE(scratch, target_stack);
   LoadJumpBuffer(masm, target_stack, true, scratch);
   __ Trap();
   __ bind(&resume);

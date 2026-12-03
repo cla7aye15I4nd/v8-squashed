@@ -976,10 +976,11 @@ void Builtins::Generate_InterpreterEntryTrampoline(
                                  offsetof(BytecodeArray, max_arguments_)));
     __ lea(eax, Operand(frame_size, eax, times_system_pointer_size, 0));
 
-    // Do a stack check to ensure we don't go over the limit.
-    __ neg(eax);
-    __ add(eax, esp);
-    __ CompareStackLimit(eax, StackLimitKind::kRealStackLimit);
+    // Do a stack check to ensure we don't go over the limit. Guard against
+    // unsigned overflow when adding the limit to the required stack space.
+    __ add(eax, __ StackLimitAsOperand(StackLimitKind::kRealStackLimit));
+    __ j(carry, &stack_overflow);
+    __ cmp(esp, eax);
     __ j(below, &stack_overflow);
 
     // If ok, push undefined as the initial value for all register file entries.
@@ -1910,6 +1911,7 @@ void Builtins::Generate_BaselineOutOfLinePrologue(MacroAssembler* masm) {
     __ Move(scratch, esp);
     DCHECK_NE(frame_size, kJavaScriptCallNewTargetRegister);
     __ sub(scratch, frame_size);
+    __ j(carry, &call_stack_guard);
     __ CompareStackLimit(scratch, StackLimitKind::kInterruptStackLimit);
     __ j(below, &call_stack_guard);
   }
@@ -3724,7 +3726,6 @@ void JSToWasmWrapperHelper(MacroAssembler* masm, wasm::Promise mode) {
     //
     // Register Choices:
     // - total_space: edx (scratch, will hold total bytes needed on stack).
-    // - hypothetical_esp: esi (scratch, original_fp is no longer needed).
     //   Cannot use ecx because ecx holds new_wrapper_buffer (under
     //   stack-switching), nor edi which holds wrapper_buffer.
     Register total_space = edx;
@@ -3737,15 +3738,12 @@ void JSToWasmWrapperHelper(MacroAssembler* masm, wasm::Promise mode) {
     __ sub(total_space, Immediate(stack_params_offset));
     __ add(total_space, result_size);
 
-    // Compare esp - total_space with the real stack limit.
-    // Note: esp - total_space will not underflow because esp is a valid stack
-    // pointer (far above 0) and total_space is bounded by Wasm limits (~tens of
-    // KiB). Thus, the unsigned comparison (below) against the real stack limit
-    // is safe.
-    Register hypothetical_esp = esi;
-    __ mov(hypothetical_esp, esp);
-    __ sub(hypothetical_esp, total_space);
-    __ CompareStackLimit(hypothetical_esp, StackLimitKind::kRealStackLimit);
+    // Compare esp against real_stack_limit + total_space, checking for
+    // unsigned overflow.
+    __ add(total_space,
+           __ StackLimitAsOperand(StackLimitKind::kRealStackLimit));
+    __ j(carry, &stack_overflow);
+    __ cmp(esp, total_space);
     __ j(below, &stack_overflow);
   }
 
@@ -4197,7 +4195,6 @@ void Builtins::Generate_WasmFXSuspend(MacroAssembler* masm) {
   Register cont = WasmFXSuspendDescriptor::GetRegisterParameter(1);
   Register arg_buffer = WasmFXSuspendDescriptor::GetRegisterParameter(2);
   Label resume;
-  __ Push(arg_buffer);
   __ Push(cont);
   __ Push(kContextRegister);
   {
@@ -4221,7 +4218,6 @@ void Builtins::Generate_WasmFXSuspend(MacroAssembler* masm) {
   __ Pop(kContextRegister);
   cont = kReturnRegister0;
   __ Pop(cont);
-  __ Pop(arg_buffer);
 
   Label ok;
   __ test(target_stack, target_stack);

@@ -173,6 +173,12 @@ class IsolateData final {
   // The value of kPointerCageBaseRegister.
   Address cage_base() const { return cage_base_; }
   StackGuard* stack_guard() { return &stack_guard_; }
+  bool has_debug_resume_generator_check() const {
+    return has_debug_resume_generator_check_ != 0;
+  }
+  void set_has_debug_resume_generator_check(bool value) {
+    has_debug_resume_generator_check_ = value ? 1 : 0;
+  }
   int32_t* regexp_static_result_offsets_vector() const {
     return regexp_static_result_offsets_vector_;
   }
@@ -222,6 +228,8 @@ class IsolateData final {
 #if V8_ENABLE_WEBASSEMBLY
   wasm::StackMemory* active_stack() { return active_stack_; }
   void set_active_stack(wasm::StackMemory* stack) { active_stack_ = stack; }
+  Address wasmfx_arg_buffer() const { return wasmfx_arg_buffer_; }
+  void set_wasmfx_arg_buffer(Address addr) { wasmfx_arg_buffer_ = addr; }
   Tagged<WasmSuspenderObject> active_suspender() { return active_suspender_; }
   void set_active_suspender(Tagged<WasmSuspenderObject> v) {
     active_suspender_ = v;
@@ -341,7 +349,9 @@ class IsolateData final {
 
   // These flags are regularly checked by write barriers.
   IsolateMarkingFlags is_marking_flag_ = IsolateMarkingFlag::kNoMarking;
-  uint8_t is_marking_flag_padding_ = 0;
+  // Set when ResumeGeneratorTrampoline must check debug stepping hooks
+  // (Debug::hook_on_function_call() || Debug::has_suspended_generator()).
+  uint8_t has_debug_resume_generator_check_ = 0;
   uint8_t is_shared_space_isolate_flag_ = false;
   uint8_t uses_shared_heap_flag_ = false;
 
@@ -478,6 +488,9 @@ class IsolateData final {
 
 #if V8_ENABLE_WEBASSEMBLY
   wasm::StackMemory* active_stack_ = nullptr;
+  // Temporarily passes the suspend argument buffer from suspend_wasmfx_stack to
+  // the matching effect handler block before any Wasm user code runs.
+  Address wasmfx_arg_buffer_ = kNullAddress;
   Tagged<WasmSuspenderObject> active_suspender_;
 #endif
 

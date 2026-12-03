@@ -445,10 +445,6 @@ void MarkCompactCollector::StartMarking(
   // GC cycle. Both CppHeap and regular V8 heap will refer to this flag.
   use_background_threads_in_cycle_ = heap_->ShouldUseBackgroundThreads();
 
-  if (v8_flags.sticky_mark_bits) {
-    heap()->Unmark();
-  }
-
   // We can clear this remembered set once we start incremental marking. During
   // incremental marking the markers will record ephemeron keys in OLD_TO_NEW
   // instead.
@@ -469,8 +465,8 @@ void MarkCompactCollector::StartMarking(
   // exchanging of worklists.
   {
     TRACE_GC(heap()->tracer(), GCTracer::Scope::MC_MARK_EMBEDDER_PROLOGUE);
-    CppHeap::From(heap_->cpp_heap())
-        ->InitializeMarking(CppHeap::CollectionType::kMajor, schedule);
+    heap_->cpp_heap()->InitializeMarking(CppHeap::CollectionType::kMajor,
+                                         schedule);
   }
 
   std::vector<Address> contexts =
@@ -487,7 +483,7 @@ void MarkCompactCollector::StartMarking(
   marking_worklists_.CreateContextWorklists(contexts);
   local_marking_worklists_ = std::make_unique<MarkingWorklists::Local>(
       &marking_worklists_,
-      CppHeap::From(heap_->cpp_heap_)->CreateCppMarkingStateForMutatorThread());
+      heap_->cpp_heap()->CreateCppMarkingStateForMutatorThread());
   local_weak_objects_ = std::make_unique<WeakObjects::Local>(weak_objects());
   marking_visitor_ = std::make_unique<MainMarkingVisitor>(
       local_marking_worklists_.get(), local_weak_objects_.get(), heap_, epoch(),
@@ -499,8 +495,7 @@ void MarkCompactCollector::StartMarking(
   // cycle. The SFI will remain in the cache until then and may remain in the
   // cache even longer in case the SFI is re-compiled.
   heap_->isolate()->compilation_cache()->MarkCompactPrologue();
-  // Marking bits are cleared by the sweeper or unmarker (if sticky mark-bits
-  // are enabled).
+  // Marking bits are cleared by the sweeper.
 #ifdef VERIFY_HEAP
   if (v8_flags.verify_heap) {
     VerifyMarkbitsAreClean();
@@ -523,7 +518,7 @@ void MarkCompactCollector::MaybeEnableBackgroundThreadsInCycle(
       heap_->concurrent_marking()->RescheduleJobIfNeeded(
           GarbageCollector::MARK_COMPACTOR);
 
-      CppHeap::From(heap_->cpp_heap_)->ReEnableConcurrentMarking();
+      heap_->cpp_heap()->ReEnableConcurrentMarking();
     }
   }
 }
@@ -537,7 +532,7 @@ void MarkCompactCollector::CollectGarbage() {
 
   MarkLiveObjects();
 
-  CppHeap::From(heap_->cpp_heap_)->ProcessCrossThreadWeakness();
+  heap_->cpp_heap()->ProcessCrossThreadWeakness();
 
   // This will walk dead object graphs and so requires that all references are
   // still intact.
@@ -545,9 +540,14 @@ void MarkCompactCollector::CollectGarbage() {
   ClearNonLiveReferences();
   VerifyMarking();
 
-  CppHeap::From(heap_->cpp_heap_)->FinishMarkingAndProcessWeakness();
+  heap_->cpp_heap()->FinishMarkingAndProcessWeakness();
 
   heap_->memory_measurement()->FinishProcessing(native_context_stats_);
+
+  // Full GCs promote all surviving young objects and clear all old-to-new
+  // remembered sets. Clear the tracked page list before Sweep()/Evacuate()
+  // can free any pages, while mutators and background threads are stopped.
+  heap_->ClearPagesWithOldToNewSlots();
 
   Sweep();
   Evacuate();
@@ -818,7 +818,7 @@ void MarkCompactCollector::Prepare() {
       TRACE_GC(heap_->tracer(), GCTracer::Scope::MC_MARK_EMBEDDER_PROLOGUE);
       // `StartMarking()` immediately starts marking which requires V8 worklists
       // to be set up.
-      CppHeap::From(heap_->cpp_heap_)->StartMarking();
+      heap_->cpp_heap()->StartMarking();
     }
   }
   if (auto* new_space = heap_->new_space()) {
@@ -836,7 +836,7 @@ void MarkCompactCollector::FinishConcurrentMarking() {
     heap_->concurrent_marking()->FlushMemoryChunkData();
     heap_->concurrent_marking()->FlushNativeContexts(&native_context_stats_);
   }
-  CppHeap::From(heap_->cpp_heap_)->FinishConcurrentMarkingIfNeeded();
+  heap_->cpp_heap()->FinishConcurrentMarkingIfNeeded();
 }
 
 void MarkCompactCollector::VerifyMarking() {
@@ -938,6 +938,8 @@ void MarkCompactCollector::Finish() {
   local_weak_objects_->next_ephemerons_local.Publish();
   local_weak_objects_.reset();
   weak_objects_.next_ephemerons.Clear();
+
+  DCHECK(heap_->old_to_new_pages_.empty());
 
   sweeper_->StartMajorSweeperTasks();
 
@@ -2260,9 +2262,8 @@ void MarkCompactCollector::MarkTransitiveClosureLinear() {
 
 void MarkCompactCollector::ProcessCppHeapWorklist() {
   TRACE_GC(heap_->tracer(), GCTracer::Scope::MC_MARK_EMBEDDER_TRACING);
-  CppHeap::From(heap_->cpp_heap_)
-      ->AdvanceMarking(v8::base::TimeDelta::Max(), SIZE_MAX,
-                       StackState::kMayContainHeapPointers);
+  heap_->cpp_heap()->AdvanceMarking(v8::base::TimeDelta::Max(), SIZE_MAX,
+                                    StackState::kMayContainHeapPointers);
 }
 
 namespace {
@@ -2560,8 +2561,7 @@ void MarkCompactCollector::MarkLiveObjects() {
   state_ = MARK_LIVE_OBJECTS;
 #endif
 
-  CppHeap::From(heap_->cpp_heap_)
-      ->EnterFinalPause(heap_->embedder_stack_state_);
+  heap_->cpp_heap()->EnterFinalPause(heap_->embedder_stack_state_);
 
   RootMarkingVisitor root_visitor(this);
 
@@ -2599,7 +2599,7 @@ void MarkCompactCollector::MarkLiveObjects() {
     CHECK(heap_->concurrent_marking()->IsStopped());
     // Lock the process-global mutex here and mark cross-thread roots again.
     // This is done as late as possible to keep locking durations short.
-    CppHeap::From(heap_->cpp_heap())->EnterProcessGlobalAtomicPause();
+    heap_->cpp_heap()->EnterProcessGlobalAtomicPause();
     if (!MarkTransitiveClosureFixpoint()) {
       MarkTransitiveClosureLinear();
     }
@@ -3178,12 +3178,6 @@ void MarkCompactCollector::ClearNonLiveReferences() {
 
   PROFILE(heap_->isolate(), WeakCodeClearEvent());
 
-  if (v8_flags.sticky_mark_bits) {
-    // TODO(333906585): Consider adjusting the dchecks that happen on clearing
-    // and move this phase into MarkingBarrier::DeactivateAll.
-    heap()->DeactivateMajorGCInProgressFlag();
-  }
-
   DCHECK(weak_objects_.transition_arrays.IsEmpty());
   DCHECK(weak_objects_.weak_references_trivial.IsEmpty());
   DCHECK(weak_objects_.weak_references_non_trivial.IsEmpty());
@@ -3371,7 +3365,8 @@ void MarkCompactCollector::FlushBytecodeFromSFI(
     const int aligned_filler_offset = ALIGN_TO_ALLOCATION_ALIGNMENT(
         sizeof(UncompiledDataWithoutPreparseData));
     heap_->CreateFillerObjectAt(compiled_data.address() + aligned_filler_offset,
-                                compiled_data_size - aligned_filler_offset);
+                                compiled_data_size - aligned_filler_offset,
+                                Executability::NOT_EXECUTABLE);
   }
 
   // Initialize the uncompiled data.
@@ -3762,7 +3757,8 @@ void RightTrimDescriptorArray(Heap* heap, Tagged<DescriptorArray> array,
   const Address aligned_end = ALIGN_TO_ALLOCATION_ALIGNMENT(end);
   if (aligned_start < aligned_end) {
     heap->CreateFillerObjectAt(aligned_start,
-                               static_cast<int>(aligned_end - aligned_start));
+                               static_cast<int>(aligned_end - aligned_start),
+                               Executability::NOT_EXECUTABLE);
   }
   if (heap::ShouldZapGarbage()) {
     heap::ZapBlock(start, aligned_start - start, kZapValue);
@@ -4140,7 +4136,7 @@ static inline void UpdateSlot(PtrComprCageBase cage_base, TSlot slot,
   // word which we update while loading the map word for updating the slot
   // on another page.
   slot.Relaxed_Store(target);
-  DCHECK_IMPLIES(!v8_flags.sticky_mark_bits, !Heap::InFromPage(target));
+  DCHECK(!Heap::InFromPage(target));
   DCHECK(!MarkCompactCollector::IsOnEvacuationCandidate(target));
 }
 
@@ -4410,10 +4406,8 @@ void MarkCompactCollector::EvacuateEpilogue() {
     DCHECK(p->will_be_promoted());
     p->set_will_be_promoted(false);
     Tagged<HeapObject> object = p->GetObject();
-    if (!v8_flags.sticky_mark_bits) {
-      MarkBit::From(heap_->isolate(), object).Clear();
-      p->SetLiveBytes(0);
-    }
+    MarkBit::From(heap_->isolate(), object).Clear();
+    p->SetLiveBytes(0);
     p->marking_progress_tracker().ResetIfEnabled();
   }
   promoted_large_pages_.clear();
@@ -5067,6 +5061,12 @@ void MarkCompactCollector::Evacuate() {
 
   UpdatePointersAfterEvacuation();
 
+  // Evacuation (RecordMigratedSlot) may have temporarily recorded OLD_TO_NEW
+  // slots on compaction target pages, which UpdatePointersAfterEvacuation()
+  // just released. Clear the tracked list again before EvacuateEpilogue()
+  // releases evacuated pages.
+  heap_->ClearPagesWithOldToNewSlots();
+
   {
     TRACE_GC(heap_->tracer(), GCTracer::Scope::MC_EVACUATE_EPILOGUE);
     EvacuateEpilogue();
@@ -5226,14 +5226,12 @@ class RememberedSetUpdatingItem : public UpdatingItem {
     if (!(*slot).GetHeapObject(&heap_object)) return;
     if (!HeapLayout::InYoungGeneration(heap_object)) return;
 
-    if (!v8_flags.sticky_mark_bits) {
-      DCHECK_IMPLIES(
-          v8_flags.minor_ms && !HeapLayout::InAnyLargeSpace(heap_object),
-          Heap::InToPage(heap_object));
-      DCHECK_IMPLIES(
-          !v8_flags.minor_ms || HeapLayout::InAnyLargeSpace(heap_object),
-          Heap::InFromPage(heap_object));
-    }
+    DCHECK_IMPLIES(
+        v8_flags.minor_ms && !HeapLayout::InAnyLargeSpace(heap_object),
+        Heap::InToPage(heap_object));
+    DCHECK_IMPLIES(
+        !v8_flags.minor_ms || HeapLayout::InAnyLargeSpace(heap_object),
+        Heap::InFromPage(heap_object));
 
     // OLD_TO_NEW slots are recorded in dead memory, so they might point to
     // dead objects. They can also point to live objects on new space pages
@@ -5954,10 +5952,6 @@ void MarkCompactCollector::StartSweepSpace(PagedSpace* space) {
 
     sweeper->AddPage(space->identity(), p);
   }
-
-  if (v8_flags.sticky_mark_bits && space->identity() == OLD_SPACE) {
-    static_cast<StickySpace*>(space)->set_old_objects_size(space->Size());
-  }
 }
 
 namespace {
@@ -6001,10 +5995,8 @@ void MarkCompactCollector::SweepLargeSpace(LargeObjectSpace* space) {
       heap_->memory_allocator()->Free(free_mode, current);
       continue;
     }
-    if (!v8_flags.sticky_mark_bits) {
-      MarkBit::From(heap_->isolate(), object).Clear();
-      current->SetLiveBytes(0);
-    }
+    MarkBit::From(heap_->isolate(), object).Clear();
+    current->SetLiveBytes(0);
     current->marking_progress_tracker().ResetIfEnabled();
     surviving_object_size += object->SafeSize().value();
   }

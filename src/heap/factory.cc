@@ -96,7 +96,6 @@
 #include "src/strings/unicode-inl.h"
 #if V8_ENABLE_WEBASSEMBLY
 #include "src/wasm/module-instantiate.h"
-#include "src/wasm/wasm-code-pointer-table-inl.h"
 #include "src/wasm/wasm-import-wrapper-cache.h"
 #include "src/wasm/wasm-opcodes-inl.h"
 #include "src/wasm/wasm-result.h"
@@ -334,7 +333,7 @@ DirectHandle<HeapObject> Factory::NewFillerObject(int size,
       allocator()->AllocateRawWith<HeapAllocator::kRetryOrFail>(
           size, allocation, origin, alignment);
   heap->CreateFillerObjectAt(result.address(), size,
-                             ClearFreedMemoryMode{false}, allocation);
+                             GetExecutability(allocation));
   SharedObjectConditionalSafePublishGuard publish_guard(result, allocation);
   return DirectHandle<HeapObject>(result, isolate());
 }
@@ -1299,18 +1298,6 @@ StringTransitionStrategy Factory::ComputeSharingStrategyForString(
     case SEQ_ONE_BYTE_STRING_TYPE:
       *shared_map = shared_seq_one_byte_string_map();
       return StringTransitionStrategy::kInPlace;
-    case EXTERNAL_TWO_BYTE_STRING_TYPE:
-      *shared_map = shared_external_two_byte_string_map();
-      return StringTransitionStrategy::kInPlace;
-    case EXTERNAL_ONE_BYTE_STRING_TYPE:
-      *shared_map = shared_external_one_byte_string_map();
-      return StringTransitionStrategy::kInPlace;
-    case UNCACHED_EXTERNAL_TWO_BYTE_STRING_TYPE:
-      *shared_map = shared_uncached_external_two_byte_string_map();
-      return StringTransitionStrategy::kInPlace;
-    case UNCACHED_EXTERNAL_ONE_BYTE_STRING_TYPE:
-      *shared_map = shared_uncached_external_one_byte_string_map();
-      return StringTransitionStrategy::kInPlace;
     default:
       return StringTransitionStrategy::kCopy;
   }
@@ -1720,17 +1707,6 @@ DirectHandle<Context> Factory::NewFunctionContext(
   return direct_handle(context, isolate());
 }
 
-#if V8_SINGLE_GENERATION_BOOL
-#define DCHECK_NEWLY_ALLOCATED_OBJECT_IS_YOUNG(isolate, object)
-#elif V8_ENABLE_STICKY_MARK_BITS_BOOL
-#define DCHECK_NEWLY_ALLOCATED_OBJECT_IS_YOUNG(isolate, object)             \
-  DCHECK_IMPLIES(!isolate->heap()->incremental_marking()->IsMajorMarking(), \
-                 HeapLayout::InYoungGeneration(object))
-#else
-#define DCHECK_NEWLY_ALLOCATED_OBJECT_IS_YOUNG(isolate, object) \
-  DCHECK(HeapLayout::InYoungGeneration(object))
-#endif
-
 DirectHandle<Context> Factory::NewCatchContext(
     DirectHandle<Context> previous, DirectHandle<ScopeInfo> scope_info,
     DirectHandle<Object> thrown_object) {
@@ -1742,7 +1718,8 @@ DirectHandle<Context> Factory::NewCatchContext(
       isolate()->catch_context_map(), Context::SizeFor(variadic_part_length),
       variadic_part_length, AllocationType::kYoung);
   DisallowGarbageCollection no_gc;
-  DCHECK_NEWLY_ALLOCATED_OBJECT_IS_YOUNG(isolate(), context);
+  DCHECK_IMPLIES(!v8_flags.single_generation,
+                 HeapLayout::InYoungGeneration(context));
   context->set_scope_info(*scope_info, SKIP_WRITE_BARRIER);
   context->set_previous(*previous, SKIP_WRITE_BARRIER);
   context->SetNoCell(Context::THROWN_OBJECT_INDEX, *thrown_object,
@@ -1764,7 +1741,8 @@ Handle<Context> Factory::NewDebugEvaluateContext(
                     Context::SizeFor(variadic_part_length),
                     variadic_part_length, AllocationType::kYoung);
   DisallowGarbageCollection no_gc;
-  DCHECK_NEWLY_ALLOCATED_OBJECT_IS_YOUNG(isolate(), context);
+  DCHECK_IMPLIES(!v8_flags.single_generation,
+                 HeapLayout::InYoungGeneration(context));
   context->set_scope_info(*scope_info, SKIP_WRITE_BARRIER);
   context->set_previous(*previous, SKIP_WRITE_BARRIER);
   context->set_extension(*ext, SKIP_WRITE_BARRIER);
@@ -1785,7 +1763,8 @@ Handle<Context> Factory::NewWithContext(DirectHandle<Context> previous,
       isolate()->with_context_map(), Context::SizeFor(variadic_part_length),
       variadic_part_length, AllocationType::kYoung);
   DisallowGarbageCollection no_gc;
-  DCHECK_NEWLY_ALLOCATED_OBJECT_IS_YOUNG(isolate(), context);
+  DCHECK_IMPLIES(!v8_flags.single_generation,
+                 HeapLayout::InYoungGeneration(context));
   context->set_scope_info(*scope_info, SKIP_WRITE_BARRIER);
   context->set_previous(*previous, SKIP_WRITE_BARRIER);
   context->set_extension(*extension, SKIP_WRITE_BARRIER);
@@ -1801,7 +1780,8 @@ DirectHandle<Context> Factory::NewBlockContext(
       isolate()->block_context_map(), Context::SizeFor(variadic_part_length),
       variadic_part_length, AllocationType::kYoung);
   DisallowGarbageCollection no_gc;
-  DCHECK_NEWLY_ALLOCATED_OBJECT_IS_YOUNG(isolate(), context);
+  DCHECK_IMPLIES(!v8_flags.single_generation,
+                 HeapLayout::InYoungGeneration(context));
   context->set_scope_info(*scope_info, SKIP_WRITE_BARRIER);
   context->set_previous(*previous, SKIP_WRITE_BARRIER);
   return direct_handle(context, isolate());
@@ -1814,7 +1794,8 @@ DirectHandle<Context> Factory::NewBuiltinContext(
       isolate()->function_context_map(), Context::SizeFor(variadic_part_length),
       variadic_part_length, AllocationType::kYoung);
   DisallowGarbageCollection no_gc;
-  DCHECK_NEWLY_ALLOCATED_OBJECT_IS_YOUNG(isolate(), context);
+  DCHECK_IMPLIES(!v8_flags.single_generation,
+                 HeapLayout::InYoungGeneration(context));
   context->set_scope_info(read_only_roots().empty_scope_info(),
                           SKIP_WRITE_BARRIER);
   context->set_previous(*native_context, SKIP_WRITE_BARRIER);
@@ -2249,16 +2230,22 @@ DirectHandle<WasmExportedFunctionData> Factory::NewWasmExportedFunctionData(
 }
 
 DirectHandle<WasmCapiFunctionData> Factory::NewWasmCapiFunctionData(
-    Address call_target, DirectHandle<CppGCManagedBase> embedder_data,
-    DirectHandle<Map> rtt, const wasm::CanonicalSig* sig) {
+    Address callback,
+    MaybeDirectHandle<TrustedManaged<wasm::WasmWrapperHandle>> wrapper_handle,
+    DirectHandle<CppGCManagedBase> embedder_data, DirectHandle<Map> rtt,
+    const wasm::CanonicalSig* sig) {
   DirectHandle<WasmImportData> import_data =
       NewWasmImportData(undefined_value(), wasm::kNoSuspend,
                         DirectHandle<WasmTrustedInstanceData>(), sig);
-  DirectHandle<WasmInternalFunction> internal = NewWasmInternalFunction(
-      import_data, -1,
-      wasm::GetProcessWideWasmCodePointerTable()
-          ->GetOrCreateHandleForNativeFunction(call_target),
-      sig);
+  WasmCodePointer call_target = wasm::kInvalidWasmCodePointer;
+  if (DirectHandle<TrustedManaged<wasm::WasmWrapperHandle>> handle;
+      wrapper_handle.ToHandle(&handle)) {
+    import_data->set_wrapper_handle(*handle);
+    DisallowGarbageCollection no_gc;
+    call_target = handle->raw(no_gc)->code_pointer();
+  }
+  DirectHandle<WasmInternalFunction> internal =
+      NewWasmInternalFunction(import_data, -1, call_target, sig);
   DirectHandle<WasmFuncRef> func_ref = NewWasmFuncRef(internal, rtt);
   // We have no generic wrappers for C-API functions, so we don't need to
   // set any call origin on {import_data}.
@@ -2270,6 +2257,7 @@ DirectHandle<WasmCapiFunctionData> Factory::NewWasmCapiFunctionData(
   result->set_func_ref(*func_ref);
   result->set_internal(*internal);
   result->set_embedder_data(*embedder_data);
+  result->set_callback(callback);
   result->set_js_promise_flags(
       WasmFunctionData::SuspendField::encode(wasm::kNoSuspend) |
       WasmFunctionData::PromiseField::encode(wasm::kNoPromise));
@@ -2868,7 +2856,8 @@ Handle<JSObject> Factory::CopyJSObjectWithAllocationSite(
       allocator()->AllocateRawWith<HeapAllocator::kRetryOrFail>(
           object_size, AllocationType::kYoung);
 
-  DCHECK_NEWLY_ALLOCATED_OBJECT_IS_YOUNG(isolate(), raw_clone);
+  DCHECK_IMPLIES(!v8_flags.single_generation,
+                 HeapLayout::InYoungGeneration(raw_clone));
 
   Heap::CopyBlock(raw_clone.address(), source->address(),
                   SafeHeapObjectSize(static_cast<uint32_t>(object_size)));

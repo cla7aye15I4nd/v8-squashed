@@ -801,6 +801,8 @@ template <typename NodeT>
 Range GetStaticRangeFor(const NodeT* node) {
   if constexpr (ValueNodeWithRange<NodeT>) {
     return node->range();
+  } else if constexpr (NodeT::kProperties.is_conversion()) {
+    return node->input_node(0)->GetStaticRange();
   } else if constexpr (NodeT::kProperties.value_representation() ==
                        ValueRepresentation::kInt32) {
     // TODO(victorgomes): we could be more precise for Int32 operations.
@@ -869,8 +871,20 @@ NodeType ValueNode::GetStaticType(compiler::JSHeapBroker* broker) {
   UNREACHABLE();
 }
 
+Range Int32ShiftRightLogical::range() const {
+  if (std::optional<int32_t> shift = TryGetInt32ConstantInput(kRightIndex)) {
+    int32_t s = *shift & 0x1f;
+    return Range(0, int64_t{UINT32_MAX} >> s);
+  }
+  return Range::Uint32();
+}
+
+Range UnsafeInt32ToUint32::range() const {
+  Range r = input_node(0)->GetStaticRange();
+  return r.IsUint32() ? r : Range::Uint32();
+}
+
 Range ValueNode::GetStaticRange() const {
-  if (is_conversion()) return input_node(0)->GetStaticRange();
   switch (opcode()) {
 #define CASE(Node)      \
   case Opcode::k##Node: \
@@ -3378,6 +3392,25 @@ void Float64SameValue::GenerateCode(MaglevAssembler* masm,
   {
     __ bind(&is_false);
     __ LoadRoot(result, RootIndex::kFalseValue);
+  }
+  __ bind(&end);
+}
+
+void Float64IsNan::SetValueLocationConstraints() {
+  UseRegister(ValueInput());
+  DefineAsRegister(this);
+}
+void Float64IsNan::GenerateCode(MaglevAssembler* masm,
+                                const ProcessingState& state) {
+  Register result = ToRegister(this->result());
+  Label is_nan, end;
+  __ JumpIfNan(ToDoubleRegister(ValueInput()), &is_nan, Label::Distance::kNear);
+  __ LoadRoot(result, flip() ? RootIndex::kTrueValue : RootIndex::kFalseValue);
+  __ Jump(&end, Label::Distance::kNear);
+  {
+    __ bind(&is_nan);
+    __ LoadRoot(result,
+                flip() ? RootIndex::kFalseValue : RootIndex::kTrueValue);
   }
   __ bind(&end);
 }
@@ -6647,15 +6680,18 @@ void ConsStringMap::GenerateCode(MaglevAssembler* masm,
   MaglevAssembler::TemporaryRegisterScope temps(masm);
   Register scratch = temps.AcquireScratch();
   static_assert(kTwoByteStringTag == 0);
+  constexpr int kInstanceTypeEncodingByteOffset =
+      offsetof(Map, instance_type_) + (V8_TARGET_BIG_ENDIAN_BOOL ? 1 : 0);
   if (left_contains_one_byte_res_map) {
-    __ LoadByte(scratch, FieldMemOperand(right, offsetof(Map, instance_type_)));
+    __ LoadByte(scratch,
+                FieldMemOperand(right, kInstanceTypeEncodingByteOffset));
     __ TestInt32AndJumpIfAllClear(scratch, kStringEncodingMask, &two_byte,
                                   Label::kNear);
   } else {
-    __ LoadByte(left, FieldMemOperand(left, offsetof(Map, instance_type_)));
+    __ LoadByte(left, FieldMemOperand(left, kInstanceTypeEncodingByteOffset));
     if (left != right) {
       __ LoadByte(scratch,
-                  FieldMemOperand(right, offsetof(Map, instance_type_)));
+                  FieldMemOperand(right, kInstanceTypeEncodingByteOffset));
       __ AndInt32(scratch, left);
       __ TestInt32AndJumpIfAllClear(scratch, kStringEncodingMask, &two_byte,
                                     Label::kNear);
@@ -9023,6 +9059,30 @@ void HoleyFloat64IsHole::GenerateCode(MaglevAssembler* masm,
 
 #endif  // V8_ENABLE_UNDEFINED_DOUBLE
 
+void BranchIfFloat64IsNan::SetValueLocationConstraints() {
+  UseRegister(ConditionInput());
+}
+void BranchIfFloat64IsNan::GenerateCode(MaglevAssembler* masm,
+                                        const ProcessingState& state) {
+  DoubleRegister input = ToDoubleRegister(ConditionInput());
+  // See MaglevAssembler::Branch.
+  bool fallthrough_when_true = if_true() == state.next_block();
+  bool fallthrough_when_false = if_false() == state.next_block();
+  if (fallthrough_when_false) {
+    if (fallthrough_when_true) {
+      // If both paths are a fallthrough, do nothing.
+      DCHECK_EQ(if_true(), if_false());
+      return;
+    }
+    __ JumpIfNan(input, if_true()->label(), Label::kFar);
+  } else {
+    __ JumpIfNotNan(input, if_false()->label(), Label::kFar);
+    if (!fallthrough_when_true) {
+      __ Jump(if_true()->label(), Label::kFar);
+    }
+  }
+}
+
 void BranchIfFloat64Compare::SetValueLocationConstraints() {
   UseRegister(LeftInput());
   UseRegister(RightInput());
@@ -9671,6 +9731,12 @@ void ConstantGapMove::PrintParams(std::ostream& os) const {
   os << " → " << target() << ")";
 }
 
+void Float64IsNan::PrintParams(std::ostream& os) const {
+  if (flip()) {
+    os << "(flipped)";
+  }
+}
+
 void Float64ToBoolean::PrintParams(std::ostream& os) const {
   if (flip()) {
     os << "(flipped)";
@@ -9841,8 +9907,8 @@ void CreateFastArrayElements::PrintParams(std::ostream& os) const {
   os << "(" << allocation_type() << ")";
 }
 
-std::optional<int32_t> NodeBase::TryGetInt32ConstantInput(int index) {
-  Node* node = input(index).node();
+std::optional<int32_t> NodeBase::TryGetInt32ConstantInput(int index) const {
+  const ValueNode* node = input_node(index);
   if (auto smi = node->TryCast<SmiConstant>()) {
     return smi->value().value();
   }

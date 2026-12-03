@@ -1334,14 +1334,6 @@ DEFINE_IMPLICATION(shared_strings, shared_heap)
 DEFINE_BOOL_READONLY(shared_string_table, false,
                      "DEPRECATED. internalize strings into shared table")
 
-DEFINE_SIZE_T(initial_shared_heap_size, 0,
-              "initial size of the shared heap (in Mbytes); "
-              "other heap size flags (e.g. initial_heap_size) take precedence")
-DEFINE_SIZE_T(
-    max_shared_heap_size, 0,
-    "max size of the shared heap (in Mbytes); "
-    "other heap size flags (e.g. max_shared_heap_size) take precedence")
-
 DEFINE_BOOL(concurrent_builtin_generation, false,
             "generate builtins concurrently on separate threads in mksnapshot")
 
@@ -2458,11 +2450,11 @@ DEFINE_BOOL_READONLY(drumbrake_exnref, false, "")
 #endif  // V8_ENABLE_DRUMBRAKE
 
 DEFINE_BOOL(wasm_allow_mixed_eh_for_testing, false,
-            "Allow mixed legacy and new exception handling instructions in the "
-            "same wasm module")
-// %WasmGenerateRandomModule() can generate modules with a mix of old and new EH
-// instructions, and crashes if the module does not compile.
-// So always allow mixing old and new EH for fuzzing.
+            "Allow legacy exception handling instructions to be used with new "
+            "exception handling or other new wasm features in the same module")
+// %WasmGenerateRandomModule() can generate modules mixing legacy EH with new
+// EH or other new features, and crashes if the module does not compile.
+// So always allow mixing legacy EH for fuzzing.
 DEFINE_IMPLICATION(fuzzing, wasm_allow_mixed_eh_for_testing)
 
 #if V8_TARGET_ARCH_ARM || V8_TARGET_ARCH_ARM64 || V8_TARGET_ARCH_X64 ||   \
@@ -2536,8 +2528,6 @@ DEFINE_INT(stress_sampling_allocation_profiler, 0,
            "Enables sampling allocation profiler with X as a sample interval")
 
 // Garbage collections flags.
-DEFINE_BOOL(lazy_new_space_shrinking, false,
-            "Enables the lazy new space shrinking strategy")
 DEFINE_SIZE_T(min_semi_space_size, 0,
               "min size of a semi-space (in MBytes), the new space consists of "
               "two semi-spaces")
@@ -3894,11 +3884,6 @@ DEFINE_NEG_NEG_IMPLICATION(concurrent_marking, concurrent_minor_ms_marking)
 DEFINE_BOOL_READONLY(
     black_allocated_pages, V8_ENABLE_BLACK_ALLOCATED_PAGES_BOOL,
     "allocate non-young objects during incremental marking on separate pages")
-
-#define V8_ENABLE_STICKY_MARK_BITS_BOOL false
-DEFINE_BOOL_READONLY(
-    sticky_mark_bits, false,
-    "DEPRECATED. use sticky mark bits for separation of generations")
 
 #ifndef DEBUG
 #define V8_MINOR_MS_CONCURRENT_MARKING_MIN_CAPACITY_DEFAULT 8

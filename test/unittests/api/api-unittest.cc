@@ -8492,8 +8492,7 @@ static void ResetWeakHandle(bool global_gc) {
     i::DisableConservativeStackScanningScopeForTesting no_stack_scanning(
         i::Isolate::Current()->heap());
 
-    if (global_gc || i::v8_flags.single_generation ||
-        i::v8_flags.sticky_mark_bits) {
+    if (global_gc || i::v8_flags.single_generation) {
       i::InvokeAtomicMajorGC(i::Isolate::Current());
     } else {
       i::InvokeMinorGC(i::Isolate::Current());
@@ -31251,6 +31250,26 @@ TEST_F(ApiTest, CodeLikeEval) {
       });
   CHECK(CompileRun("eval(new Other())").IsEmpty());
   ExpectInt32("eval(new CodeLike())", 12);
+}
+
+TEST_F(ApiTest, CodeLikeEvalToStringThrows) {
+  LocalContext env;
+  v8::Isolate* isolate = env.isolate();
+  v8::HandleScope scope(isolate);
+
+  auto throwing_to_string = v8::FunctionTemplate::New(
+      isolate, [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+        CHECK(i::ValidateCallbackInfo(info));
+        info.GetIsolate()->ThrowException(v8_str("toString threw"));
+      });
+  SetupCodeLike(&env, "CodeLike", throwing_to_string, true);
+
+  // The exception from ToString propagates out of both direct and indirect
+  // eval.
+  ExpectString("try { eval(new CodeLike()) } catch (e) { e }",
+               "toString threw");
+  ExpectString("try { (0, eval)(new CodeLike()) } catch (e) { e }",
+               "toString threw");
 }
 
 TEST_F(ApiTest, CodeLikeFunction) {
