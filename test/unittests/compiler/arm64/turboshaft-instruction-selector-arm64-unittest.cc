@@ -151,6 +151,22 @@ const int32_t kAddSubImmediates[] = {
     10682368, 11059200, 11460608, 13168640, 13176832, 14336000, 15028224,
     15597568, 15892480, 16773120};
 
+static const std::array<int32_t, 20> kLoadStoreImmediates8 = {
+    -256, -255, -3,  -2,   -1,   0,    1,    2,    3,    255,
+    256,  257,  258, 1000, 1001, 2121, 2442, 4093, 4094, 4095};
+
+static const std::array<int32_t, 20> kLoadStoreImmediates16 = {
+    -256, -255, -3,  -2,   -1,   0,    1,    2,    3,    255,
+    256,  258,  260, 4096, 4098, 4100, 4242, 6786, 8188, 8190};
+
+static const std::array<int32_t, 20> kLoadStoreImmediates32 = {
+    -256, -255, -3,   -2,   -1,   0,    1,    2,    3,     255,
+    256,  260,  4096, 4100, 8192, 8196, 3276, 3280, 16376, 16380};
+
+static const std::array<int32_t, 20> kLoadStoreImmediates64 = {
+    -256, -255, -3,   -2,   -1,   0,    1,     2,     3,     255,
+    256,  264,  4096, 4104, 8192, 8200, 16384, 16392, 32752, 32760};
+
 // ARM64 flag setting data processing instructions.
 const MachInst2 kDPFlagSetInstructions[] = {
     {TSBinop::kWord32BitwiseAnd, "Word32BitwiseAnd", kArm64Tst32,
@@ -637,6 +653,41 @@ TEST_P(TurboshaftInstructionSelectorAddSubTest, SignedExtendWord) {
   EXPECT_EQ(kMode_Operand2_R_SXTW, s[0]->addressing_mode());
   ASSERT_EQ(2U, s[0]->InputCount());
   ASSERT_EQ(1U, s[0]->OutputCount());
+}
+
+TEST_P(TurboshaftInstructionSelectorAddSubTest, UnsignedExtendWord) {
+  const AddSub dpi = GetParam();
+  const MachineType type = dpi.mi.machine_type;
+  if (type != MachineType::Int64()) return;
+  StreamBuilder m(this, type, type, MachineType::Uint32());
+  OpIndex index = m.Parameter(1);
+  m.Return(m.Emit(dpi.mi.op, m.Parameter(0), m.ChangeUint32ToUint64(index)));
+  Stream s = m.Build();
+  ASSERT_EQ(1U, s.size());
+  EXPECT_EQ(dpi.mi.arch_opcode, s[0]->arch_opcode());
+  EXPECT_EQ(kMode_Operand2_R_UXTW, s[0]->addressing_mode());
+  ASSERT_EQ(2U, s[0]->InputCount());
+  EXPECT_EQ(s.ToVreg(index), s.ToVreg(s[0]->InputAt(1)));
+  ASSERT_EQ(1U, s[0]->OutputCount());
+}
+
+TEST_P(TurboshaftInstructionSelectorAddSubTest,
+       UnsignedExtendWordOfZeroExtendedValue) {
+  const AddSub dpi = GetParam();
+  const MachineType type = dpi.mi.machine_type;
+  if (type != MachineType::Int64()) return;
+  StreamBuilder m(this, type, type, MachineType::Uint32(),
+                  MachineType::Uint32());
+  // A 32-bit add clears the upper half of its result, so the extension emits
+  // no code and there is nothing to fold.
+  m.Return(m.Emit(
+      dpi.mi.op, m.Parameter(0),
+      m.ChangeUint32ToUint64(m.Word32Add(m.Parameter(1), m.Parameter(2)))));
+  Stream s = m.Build();
+  ASSERT_EQ(2U, s.size());
+  EXPECT_EQ(kArm64Add32, s[0]->arch_opcode());
+  EXPECT_EQ(dpi.mi.arch_opcode, s[1]->arch_opcode());
+  EXPECT_EQ(kMode_None, s[1]->addressing_mode());
 }
 
 INSTANTIATE_TEST_SUITE_P(TurboshaftInstructionSelectorTest,
@@ -6597,6 +6648,53 @@ TEST_F(TurboshaftInstructionSelectorTest, MoveLaneZero) {
   }
 }
 
+using TurboshaftInstructionSelectorSimdStoreLaneTest =
+    TurboshaftInstructionSelectorTestWithParam<
+        std::tuple<int, ArchOpcode, std::array<int32_t, 20>>>;
+
+TEST_P(TurboshaftInstructionSelectorSimdStoreLaneTest, LaneZeroRegisterIndex) {
+  int lane_size_in_bytes = std::get<0>(GetParam());
+  StreamBuilder builder(this, MachineType::Int32(), MachineType::Pointer(),
+                        MachineType::Pointer(), MachineType::Simd128());
+  builder.Simd128LaneMemory(
+      builder.Parameter(0), builder.Parameter(1), builder.Parameter(2),
+      Simd128LaneMemoryOp::Mode::kStore, LoadOp::Kind::Trapping(),
+      Simd128LaneMemoryOp::LaneKindFromBytes(lane_size_in_bytes), 0, 0);
+  builder.Return(builder.Int32Constant(0));
+  Stream stream = builder.Build();
+  ASSERT_EQ(2U, stream.size());
+  EXPECT_EQ(kArm64Add, stream[0]->arch_opcode());
+  EXPECT_EQ(kArm64StoreLane, stream[1]->arch_opcode());
+  EXPECT_EQ(0, stream.ToInt32(stream[1]->InputAt(1)));
+}
+
+TEST_P(TurboshaftInstructionSelectorSimdStoreLaneTest, LaneZeroImmediateIndex) {
+  const auto& [lane_size_in_bytes, store_opcode, immediates] = GetParam();
+  for (int32_t index : immediates) {
+    StreamBuilder builder(this, MachineType::Int32(), MachineType::Pointer(),
+                          MachineType::Simd128());
+    builder.Simd128LaneMemory(
+        builder.Parameter(0), builder.Int64Constant(index),
+        builder.Parameter(1), Simd128LaneMemoryOp::Mode::kStore,
+        LoadOp::Kind::Trapping(),
+        Simd128LaneMemoryOp::LaneKindFromBytes(lane_size_in_bytes), 0, 0);
+    builder.Return(builder.Int32Constant(0));
+    Stream stream = builder.Build();
+    ASSERT_EQ(1U, stream.size());
+    EXPECT_EQ(store_opcode, stream[0]->arch_opcode());
+    EXPECT_EQ(kMode_MRI, stream[0]->addressing_mode());
+    EXPECT_EQ(index, stream.ToInt32(stream[0]->InputAt(2)));
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TurboshaftInstructionSelectorTest,
+    TurboshaftInstructionSelectorSimdStoreLaneTest,
+    ::testing::Values(std::make_tuple(1, kArm64StrVb, kLoadStoreImmediates8),
+                      std::make_tuple(2, kArm64StrVh, kLoadStoreImmediates16),
+                      std::make_tuple(4, kArm64StrVs, kLoadStoreImmediates32),
+                      std::make_tuple(8, kArm64StrVd, kLoadStoreImmediates64)));
+
 TEST_F(TurboshaftInstructionSelectorTest, LoadTwoMultiple) {
   {
     // Test deinterleaved 64x4 protected load, register index.
@@ -7661,40 +7759,28 @@ std::ostream& operator<<(std::ostream& os, const MemoryAccess& memacc) {
 
 }  // namespace
 
-static const std::array<int32_t, 20> kLoadStoreImmediates32 = {
-    -256, -255, -3,   -2,   -1,   0,    1,    2,    3,     255,
-    256,  260,  4096, 4100, 8192, 8196, 3276, 3280, 16376, 16380};
-
-static const std::array<int32_t, 20> kLoadStoreImmediates64 = {
-    -256, -255, -3,   -2,   -1,   0,    1,     2,     3,     255,
-    256,  264,  4096, 4104, 8192, 8200, 16384, 16392, 32752, 32760};
-
 // clang-format off
 static const MemoryAccess kMemoryAccesses[] = {
     {MemoryRepresentation::Int8(),
      RegisterRepresentation::Word32(),
      kArm64LdrsbW,
      kArm64Strb,
-     {-256, -255, -3,  -2,   -1,   0,    1,    2,    3,    255,
-      256,  257,  258, 1000, 1001, 2121, 2442, 4093, 4094, 4095}},
+     kLoadStoreImmediates8},
     {MemoryRepresentation::Uint8(),
      RegisterRepresentation::Word32(),
      kArm64Ldrb,
      kArm64Strb,
-     {-256, -255, -3,  -2,   -1,   0,    1,    2,    3,    255,
-      256,  257,  258, 1000, 1001, 2121, 2442, 4093, 4094, 4095}},
+     kLoadStoreImmediates8},
     {MemoryRepresentation::Int16(),
      RegisterRepresentation::Word32(),
      kArm64LdrshW,
      kArm64Strh,
-     {-256, -255, -3,  -2,   -1,   0,    1,    2,    3,    255,
-      256,  258,  260, 4096, 4098, 4100, 4242, 6786, 8188, 8190}},
+     kLoadStoreImmediates16},
     {MemoryRepresentation::Uint16(),
      RegisterRepresentation::Word32(),
      kArm64Ldrh,
      kArm64Strh,
-     {-256, -255, -3,  -2,   -1,   0,    1,    2,    3,    255,
-      256,  258,  260, 4096, 4098, 4100, 4242, 6786, 8188, 8190}},
+     kLoadStoreImmediates16},
     {MemoryRepresentation::Int32(),
      RegisterRepresentation::Word32(),
      kArm64LdrW,
@@ -7717,19 +7803,19 @@ static const MemoryAccess kMemoryAccesses[] = {
      kLoadStoreImmediates64},
     {MemoryRepresentation::Float32(),
      RegisterRepresentation::Float32(),
-     kArm64LdrS,
-     kArm64StrS,
+     kArm64LdrVs,
+     kArm64StrVs,
      kLoadStoreImmediates32},
     {MemoryRepresentation::Float64(),
      RegisterRepresentation::Float64(),
-     kArm64LdrD,
-     kArm64StrD,
+     kArm64LdrVd,
+     kArm64StrVd,
      kLoadStoreImmediates64},
 #if V8_ENABLE_WEBASSEMBLY
     {MemoryRepresentation::Simd128(),
      RegisterRepresentation::Simd128(),
-     kArm64LdrQ,
-     kArm64StrQ,
+     kArm64LdrVq,
+     kArm64StrVq,
      {-256, -255, -3,   -2,   -1,   0,     1,     2,     3,     255,
       256,  272,  4096, 8192, 8208, 16384, 16400, 32752, 65504, 65520}},
 #endif  // V8_ENABLE_WEBASSEMBLY
@@ -8384,7 +8470,7 @@ TEST_F(TurboshaftInstructionSelectorTest, LoadTransform) {
     int expected_lanesize = std::get<2>(config);
 
     ASSERT_EQ(2U, s.size());
-    EXPECT_EQ(kArm64LdrD, s[0]->arch_opcode());
+    EXPECT_EQ(kArm64LdrVd, s[0]->arch_opcode());
     EXPECT_EQ(expected_opcode, s[1]->arch_opcode());
     EXPECT_EQ(expected_lanesize,
               LaneSizeBits(LaneSizeField::decode(s[1]->opcode())));
@@ -8468,6 +8554,42 @@ TEST_F(TurboshaftInstructionSelectorTest, AtomicStoreWithWriteBarrier) {
   EXPECT_EQ(kMode_MRR, s[1]->addressing_mode());
   EXPECT_EQ(RecordWriteModeField::decode(s[1]->opcode()),
             RecordWriteMode::kValueIsAny);
+}
+
+TEST_F(TurboshaftInstructionSelectorTest, LoadFloat16) {
+  StreamBuilder builder(this, MachineType::Float32(), MachineType::Pointer());
+  OpIndex load = builder.Load(
+      builder.Parameter(0), builder.Int64Constant(2), LoadOp::Kind::Trapping(),
+      MemoryRepresentation::Float16(), RegisterRepresentation::Float32());
+  builder.Return(load);
+  Stream stream = builder.Build();
+  ASSERT_EQ(2U, stream.size());
+  EXPECT_EQ(kArm64LdrVh, stream[0]->arch_opcode());
+  EXPECT_EQ(kMemoryAccessTrapping,
+            AccessModeField::decode(stream[0]->opcode()));
+  EXPECT_EQ(kArm64Float16ToFloat32, stream[1]->arch_opcode());
+  EXPECT_EQ(stream.ToVreg(stream[0]->Output()),
+            stream.ToVreg(stream[1]->InputAt(0)));
+  EXPECT_EQ(stream.ToVreg(load), stream.ToVreg(stream[1]->Output()));
+}
+
+TEST_F(TurboshaftInstructionSelectorTest, StoreFloat16) {
+  StreamBuilder builder(this, MachineType::Int32(), MachineType::Pointer(),
+                        MachineType::Float32());
+  builder.Store(builder.Parameter(0), builder.Int64Constant(2),
+                builder.Parameter(1), StoreOp::Kind::Trapping(),
+                MemoryRepresentation::Float16(), kNoWriteBarrier);
+  builder.Return(builder.Int32Constant(0));
+  Stream stream = builder.Build();
+  ASSERT_EQ(2U, stream.size());
+  EXPECT_EQ(kArm64Float32ToFloat16, stream[0]->arch_opcode());
+  EXPECT_EQ(kArm64StrVh, stream[1]->arch_opcode());
+  EXPECT_EQ(kMemoryAccessTrapping,
+            AccessModeField::decode(stream[1]->opcode()));
+  EXPECT_EQ(stream.ToVreg(builder.Parameter(1)),
+            stream.ToVreg(stream[0]->InputAt(0)));
+  EXPECT_EQ(stream.ToVreg(stream[0]->Output()),
+            stream.ToVreg(stream[1]->InputAt(0)));
 }
 
 // -----------------------------------------------------------------------------

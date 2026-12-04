@@ -667,10 +667,10 @@ void Builtins::Generate_ResumeGeneratorTrampoline(MacroAssembler* masm) {
   //  -- lr : return address
   // -----------------------------------
   // Store input value into generator object.
-  __ StoreTaggedField(r3, FieldMemOperand(r4, offsetof(JSGeneratorObject,
-                                                       input_or_debug_pos_)));
-  __ RecordWriteField(r4, offsetof(JSGeneratorObject, input_or_debug_pos_), r3,
-                      r6, kLRHasNotBeenSaved, SaveFPRegsMode::kIgnore);
+  __ StoreTaggedField(r3,
+                      FieldMemOperand(r4, offsetof(JSGeneratorObject, input_)));
+  __ RecordWriteField(r4, offsetof(JSGeneratorObject, input_), r3, r6,
+                      kLRHasNotBeenSaved, SaveFPRegsMode::kIgnore);
   // Check that r4 is still valid, RecordWrite might have clobbered it.
   __ AssertGeneratorObject(r4);
 
@@ -1310,7 +1310,8 @@ void Builtins::Generate_BaselineOutOfLinePrologue(MacroAssembler* masm) {
     UseScratchRegisterScope inner_temps(masm);
     Register sp_minus_frame_size = inner_temps.Acquire();
     Register interrupt_limit = inner_temps.Acquire();
-    __ SubS64(sp_minus_frame_size, sp, frame_size);
+    __ SubS64(sp_minus_frame_size, sp, frame_size, LeaveOE, SetRC);
+    __ blt(&call_stack_guard);
     __ LoadStackLimit(interrupt_limit, StackLimitKind::kInterruptStackLimit);
     __ CmpU64(sp_minus_frame_size, interrupt_limit);
     __ blt(&call_stack_guard);
@@ -1485,7 +1486,8 @@ void Builtins::Generate_InterpreterEntryTrampoline(
     __ AddS64(r8, r5, r8);
 
     // Do a stack check to ensure we don't go over the limit.
-    __ sub(r8, sp, r8);
+    __ sub(r8, sp, r8, LeaveOE, SetRC);
+    __ blt(&stack_overflow);
     __ LoadStackLimit(scratch, StackLimitKind::kRealStackLimit);
     __ CmpU64(r8, scratch);
     __ blt(&stack_overflow);
@@ -3622,7 +3624,7 @@ void Generate_WasmResumeHelper(MacroAssembler* masm, wasm::OnResume on_resume) {
   // Set a sentinel value for the spill slots visited by the GC.
   ResetWasmJspiFrameStackSlots(masm);
 
-  regs.ResetExcept(closure);
+  regs.ResetExcept(closure, kContextRegister);
 
   // -------------------------------------------
   // Load suspender from closure.
@@ -3642,7 +3644,7 @@ void Generate_WasmResumeHelper(MacroAssembler* masm, wasm::OnResume on_resume) {
   __ LoadTaggedField(
       suspender, FieldMemOperand(resume_data,
                                  offsetof(WasmResumeData, trusted_suspender_)));
-  regs.ResetExcept(suspender);
+  regs.ResetExcept(suspender, kContextRegister);
 
   // -------------------------------------------
   // Save current state.
@@ -3658,9 +3660,11 @@ void Generate_WasmResumeHelper(MacroAssembler* masm, wasm::OnResume on_resume) {
   __ LoadU64(target_stack,
              FieldMemOperand(suspender, offsetof(WasmSuspenderObject, stack_)));
 
+  // Preserve kContextRegister across SwitchStacks; the kThrow path passes it to
+  // Runtime::kThrow (which needs a valid context for Isolate::Throw/debugger).
   SwitchStacks(masm, ExternalReference::wasm_resume_jspi_stack(), target_stack,
-               &suspend, suspender, {target_stack});
-  regs.ResetExcept(target_stack);
+               &suspend, suspender, {target_stack, kContextRegister});
+  regs.ResetExcept(target_stack, kContextRegister);
 
   // -------------------------------------------
   // Load state from target jmpbuf (longjmp).
@@ -3678,6 +3682,10 @@ void Generate_WasmResumeHelper(MacroAssembler* masm, wasm::OnResume on_resume) {
     // Pop this frame now. The unwinder expects that the first WASM_JSPI
     // frame is the outermost one.
     __ LeaveFrame(StackFrame::WASM_JSPI);
+    // Enter an INTERNAL frame so Runtime::kThrow sees a valid frame for
+    // WasmReject while keeping WasmToJsWrapper's return PC paired with its
+    // frame.
+    __ EnterFrame(StackFrame::INTERNAL);
     // Forward the onRejected value to kThrow.
     __ Push(kReturnRegister0);
     __ CallRuntime(Runtime::kThrow);
@@ -4204,13 +4212,11 @@ void JSToWasmWrapperHelper(MacroAssembler* masm, wasm::Promise mode) {
       __ SubS64(total_space, total_space, Operand(stack_params_offset));
       __ AddS64(total_space, total_space, return_space);
 
-      // Compare sp - total_space with the real stack limit.
-      // Note: sp - total_space will not underflow because sp is a valid stack
-      // pointer (far above 0) and total_space is bounded by Wasm limits (~tens
-      // of KiB). Thus, the unsigned comparison (lo) against the real stack
-      // limit is safe.
+      // Compare sp - total_space with the real stack limit, checking for
+      // unsigned underflow.
       Register hypothetical_sp = total_space;
-      __ SubS64(hypothetical_sp, sp, total_space);
+      __ SubS64(hypothetical_sp, sp, total_space, LeaveOE, SetRC);
+      __ blt(&stack_overflow);
 
       DEFINE_SCOPED(stack_limit);
       __ LoadStackLimit(stack_limit, StackLimitKind::kRealStackLimit);

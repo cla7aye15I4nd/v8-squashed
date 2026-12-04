@@ -2711,6 +2711,7 @@
   'regress/wasm/regress-493307331': [SKIP],
 
   # Test writes snapshot to /dev/null
+  'compiler/regress-591331365': [SKIP],
   'regress/regress-494583765' : [SKIP],
 }],
 
@@ -2931,6 +2932,7 @@
   'wasm/js-to-wasm-invalid-sig': [SKIP],
   'wasm/shuffles': [SKIP],
   'wasm/stack-switching-params': [SKIP],
+  'wasm/wasmfx-large-entry-wrapper*': [SKIP],
   'wasm/cont-bind': [SKIP],
   'wasm/half-shuffles': [SKIP],
   'wasm/quarter-shuffles': [SKIP],
@@ -3062,6 +3064,7 @@
   'compiler/native-context-specialization-hole-check': [SKIP],
   'compiler/test-literal-map-migration': [SKIP],
   'compiler/fast-api-sequences-x64': [SKIP],
+  'maglev/array-push-smi-to-object-transition': [SKIP],
 
   # TODO(v8:12031): Reimplement elements kinds transitions when concurrent
   # inlining.
@@ -3122,6 +3125,7 @@
   'wasm/growable-stacks': [SKIP],
   'wasm/growable-stacks-simd': [SKIP],
   'wasm/test-growable-tail-call-*': [SKIP],
+  'wasm/wasmfx-large-entry-wrapper*': [SKIP],
   'regress/wasm/regress-421055121': [SKIP],
   'regress/wasm/regress-513250424': [SKIP],
   'regress/wasm/regress-520777574': [SKIP],
@@ -3234,12 +3238,12 @@
 }],  # 'not js_shared_memory'
 
 ##############################################################################
-['variant == always_sparkplug or variant == always_sparkplug_and_stress_regexp_jit', {
+['variant == always_sparkplug or variant == always_sparkplug_and_stress_regexp_jit or variant == sparkplug_reg_cache', {
   # Tests that rely on turbofan
   'wasm/bigint-opt': [SKIP],
   # BUG(501108091): Sparkplug code is not correctly merged.
   'regress/regress-1497251': [SKIP],
-}], # variant == always_sparkplug or variant == always_sparkplug_and_stress_regexp_jit
+}], # variant == always_sparkplug or variant == always_sparkplug_and_stress_regexp_jit or variant == sparkplug_reg_cache
 
 ##############################################################################
 ['variant == stress_regexp_jit or variant == always_sparkplug_and_stress_regexp_jit', {
@@ -3320,6 +3324,7 @@
   'wasm/growable-stacks': [SKIP],
   'wasm/growable-stacks-simd': [SKIP],
   'wasm/test-growable-tail-call-*': [SKIP],
+  'wasm/wasmfx-large-entry-wrapper*': [SKIP],
   'regress/wasm/regress-v8-14471': [SKIP],
   'regress/wasm/regress-336852356': [SKIP],
   'regress/wasm/regress-336358915': [SKIP],
@@ -3389,8 +3394,9 @@
 }],  # variant in [jit_fuzzing, jit_fuzzing_maglev]
 
 ##############################################################################
-['variant in [no_lfa, always_sparkplug_and_stress_regexp_jit, stress_concurrent_inlining]', {
+['variant in [no_lfa, always_sparkplug_and_stress_regexp_jit, stress_concurrent_inlining, sparkplug_reg_cache]', {
   # https://crbug.com/453967876
+  # The register-cache variants use --always-sparkplug.
   'osr-elements-kind': [FAIL],
 }],
 

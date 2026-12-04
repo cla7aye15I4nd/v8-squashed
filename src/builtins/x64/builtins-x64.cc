@@ -836,16 +836,16 @@ void Builtins::Generate_ResumeGeneratorTrampoline(MacroAssembler* masm) {
   // -----------------------------------
 
   // Store input value into generator object.
-  __ StoreTaggedField(
-      FieldOperand(rdx, offsetof(JSGeneratorObject, input_or_debug_pos_)), rax);
+  __ StoreTaggedField(FieldOperand(rdx, offsetof(JSGeneratorObject, input_)),
+                      rax);
   Register object = WriteBarrierDescriptor::ObjectRegister();
   __ Move(object, rdx);
   // 16-byte stack alignment: this builtin is frameless and callers call it with
   // an aligned rsp, so the single return address slot leaves rsp at 8 mod 16.
   // Pad it for the RecordWrite builtin call.
   if constexpr (ShouldPadArguments(1)) __ PushTaggedStackPadding();
-  __ RecordWriteField(object, offsetof(JSGeneratorObject, input_or_debug_pos_),
-                      rax, WriteBarrierDescriptor::SlotAddressRegister(),
+  __ RecordWriteField(object, offsetof(JSGeneratorObject, input_), rax,
+                      WriteBarrierDescriptor::SlotAddressRegister(),
                       SaveFPRegsMode::kIgnore);
   if constexpr (ShouldPadArguments(1)) __ DropStackPadding();
   // Check that rdx is still valid, RecordWrite might have clobbered it.
@@ -3544,8 +3544,10 @@ void Generate_RestoreFrameDescriptionRegisters(MacroAssembler* masm,
     __ movdqu(xmm_reg, Operand(frame_description, src_offset));
   }
 
-  // Restore the non-xmm registers from the stack.
-  for (int i = Register::kNumRegisters - 1; i >= 0; i--) {
+  // Restore the non-xmm registers from the stack. Only the base registers
+  // (rax..r15) are saved by Generate_DeoptimizationEntry, see the comment
+  // there.
+  for (int i = kNumBaseRegs - 1; i >= 0; i--) {
     Register r = Register::from_code(i);
     // Do not restore rsp and kScratchRegister.
     if (r == rsp || r == kScratchRegister) continue;
@@ -4598,8 +4600,10 @@ void Generate_WasmResumeHelper(MacroAssembler* masm, wasm::OnResume on_resume) {
   Register target_stack = rbx;
   __ movq(target_stack,
           FieldOperand(suspender, offsetof(WasmSuspenderObject, stack_)));
+  // Preserve kContextRegister across SwitchStacks; the kThrow path passes it to
+  // Runtime::kThrow (which needs a valid context for Isolate::Throw/debugger).
   SwitchStacks(masm, ExternalReference::wasm_resume_jspi_stack(), target_stack,
-               &suspend, suspender, {target_stack});
+               &suspend, suspender, {target_stack, kContextRegister});
   suspender = no_reg;
 
   // -------------------------------------------
@@ -4614,9 +4618,12 @@ void Generate_WasmResumeHelper(MacroAssembler* masm, wasm::OnResume on_resume) {
     // Pop this frame now. The unwinder expects that the first WASM_JSPI
     // frame is the outermost one.
     __ LeaveFrame(StackFrame::WASM_JSPI);
+    // Enter an INTERNAL frame so Runtime::kThrow sees a valid frame for
+    // WasmReject while keeping WasmToJsWrapper's return PC paired with its
+    // frame.
+    __ EnterFrame(StackFrame::INTERNAL);
     // Forward the onRejected value to kThrow.
-    __ pushq(kReturnRegister0);
-    __ Move(kContextRegister, Smi::zero());
+    __ PushArgument(kReturnRegister0);
     __ CallRuntime(Runtime::kThrow);
   } else {
     // Resume the stack normally.
@@ -5760,8 +5767,17 @@ void Generate_DeoptimizationEntry(MacroAssembler* masm,
   }
 
   // Save all general purpose registers, they will later be copied to the
-  // deoptimizer's FrameDescription.
-  static constexpr int kNumberOfRegisters = Register::kNumRegisters;
+  // deoptimizer's FrameDescription. This builtin is in the snapshot and must
+  // run on CPUs without APX_F, so only the base registers are saved: pushing
+  // r16..r31 needs a REX2 prefix, which would #UD there. The register
+  // allocator never hands out r16..r31, so they hold no deopt state.
+  static_assert(
+      (uint64_t{kAllocatableGeneralRegisters.bits()} >> kNumBaseRegs) == 0);
+#if V8_ENABLE_WEBASSEMBLY
+  static_assert((uint64_t{wasm::kLiftoffAssemblerGpCacheRegs.bits()} >>
+                 kNumBaseRegs) == 0);
+#endif  // V8_ENABLE_WEBASSEMBLY
+  static constexpr int kNumberOfRegisters = kNumBaseRegs;
   for (int i = 0; i < kNumberOfRegisters; i++) {
     __ pushq(Register::from_code(i));
   }
@@ -6004,7 +6020,8 @@ void Builtins::Generate_DumpFrame(MacroAssembler* masm) {
     __ movdqu(Operand(rsp, offset), xmm_reg);
   }
 
-  constexpr int kNumberOfRegisters = Register::kNumRegisters;
+  // Base registers only, see Generate_DeoptimizationEntry.
+  constexpr int kNumberOfRegisters = kNumBaseRegs;
   for (int i = 0; i < kNumberOfRegisters; i++) {
     __ pushq(Register::from_code(i));
   }

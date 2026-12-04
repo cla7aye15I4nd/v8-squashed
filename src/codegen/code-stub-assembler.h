@@ -176,8 +176,6 @@ class V8_EXPORT_PRIVATE CodeStubAssembler
     return UncheckedCast<Smi>(value);
   }
 
-  TNode<String> TaggedToDirectString(TNode<Object> value, Label* fail);
-
   TNode<HeapObject> TaggedToHeapObject(TNode<Object> value, Label* fail) {
     GotoIf(TaggedIsSmi(value), fail);
     return UncheckedCast<HeapObject>(value);
@@ -2482,6 +2480,12 @@ class V8_EXPORT_PRIVATE CodeStubAssembler
   // The call count is located at feedback_vector[slot_id + 1].
   void IncrementCallCount(TNode<FeedbackVector> feedback_vector,
                           TNode<UintPtrT> slot_id);
+
+  // Resuming a generator reenters its function through the unoptimized
+  // prologue, which counts the resume as another invocation. This undoes
+  // that, so that call frequencies inside resumable functions are relative
+  // to actual calls.
+  void UndoInvocationCountForResume(TNode<FeedbackVector> feedback_vector);
 
   // Specify DestroySource{true} if {from_array} is being supplanted by
   // {to_array}. This offers a slight performance benefit by simply copying the
@@ -5332,17 +5336,12 @@ class ToDirectStringAssembler : public CodeStubAssembler {
   // otherwise.
   TNode<String> ToDirect();
 
-  // Returns a pointer to the beginning of the string data.
-  // Jumps to if_bailout if the external string cannot be unpacked.
-  TNode<RawPtrT> PointerToData(Label* if_bailout) {
-    return TryToSequential(PTR_TO_DATA, if_bailout);
-  }
+  // Returns a pointer to the beginning of the string data. For an uncached
+  // external string, this calls into C++, which does not allocate.
+  TNode<RawPtrT> PointerToData() { return ToSequential(PTR_TO_DATA); }
 
   // Returns a pointer that, offset-wise, looks like a String.
-  // Jumps to if_bailout if the external string cannot be unpacked.
-  TNode<RawPtrT> PointerToString(Label* if_bailout) {
-    return TryToSequential(PTR_TO_STRING, if_bailout);
-  }
+  TNode<RawPtrT> PointerToString() { return ToSequential(PTR_TO_STRING); }
 
   // Jumps to {if_bailout} if the direct string's map changed since the last
   // TryToDirect, i.e. if a GC thinned it or swapped in an external resource.
@@ -5357,7 +5356,7 @@ class ToDirectStringAssembler : public CodeStubAssembler {
   TNode<Word32T> is_external() { return var_is_external_.value(); }
 
  private:
-  TNode<RawPtrT> TryToSequential(StringPointerKind ptr_kind, Label* if_bailout);
+  TNode<RawPtrT> ToSequential(StringPointerKind ptr_kind);
 
   TVariable<String> var_string_;
 #if V8_STATIC_ROOTS_BOOL

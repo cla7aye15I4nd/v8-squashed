@@ -214,6 +214,23 @@ void CodeStubAssembler::IncrementCallCount(
                           SKIP_WRITE_BARRIER, kTaggedSize);
 }
 
+void CodeStubAssembler::UndoInvocationCountForResume(
+    TNode<FeedbackVector> feedback_vector) {
+  Comment("undo invocation count for resume");
+  constexpr int kOffset = offsetof(FeedbackVector, invocation_count_);
+  TNode<Uint32T> count = LoadObjectField<Uint32T>(feedback_vector, kOffset);
+  // Never go below one, since the prologue might not have counted this
+  // resume, for example after the count was reset or when entering through
+  // optimized code that deopted before the resume. The prologue increment
+  // wraps, so compare unsigned like debug coverage reads it.
+  Label done(this);
+  GotoIfNot(Uint32GreaterThan(count, Uint32Constant(1)), &done);
+  StoreObjectFieldNoWriteBarrier(feedback_vector, kOffset,
+                                 Uint32Sub(count, Uint32Constant(1)));
+  Goto(&done);
+  BIND(&done);
+}
+
 void CodeStubAssembler::FastCheck(TNode<BoolT> condition) {
   Label ok(this), not_ok(this, Label::kDeferred);
   Branch(condition, &ok, &not_ok);
@@ -2130,8 +2147,29 @@ TNode<RawPtrT> CodeStubAssembler::LoadCppHeapPointerFromObject(
 
   // 6. Extract the pointer.
   // pointer = entry >> kCppHeapPointerPayloadShift
-  return ReinterpretCast<RawPtrT>(
-      WordShr(entry, IntPtrConstant(kCppHeapPointerPayloadShift)));
+  TNode<IntPtrT> payload =
+      Signed(WordShr(entry, IntPtrConstant(kCppHeapPointerPayloadShift)));
+#ifdef V8_COMPRESS_CPPHEAP_POINTERS
+  constexpr bool kDecompressCppHeapPointer = true;
+#else
+  constexpr bool kDecompressCppHeapPointer = false;
+#endif  // V8_COMPRESS_CPPHEAP_POINTERS
+  TVARIABLE(IntPtrT, payload_var, payload);
+  Label done(this);
+  // Use UniqueInt32Constant instead of BoolConstant here in order to ensure
+  // that the graph structure does not depend on the value of the predicate
+  // (BoolConstant uses cached nodes).
+  GotoIfNot(UniqueInt32Constant(kDecompressCppHeapPointer), &done);
+  GotoIf(WordEqual(payload, IntPtrConstant(0)), &done, GotoHint::kFallthrough);
+  {
+    TNode<IntPtrT> cage_base =
+        Load<IntPtrT>(IsolateField(IsolateFieldId::kCppHeapCageBase));
+    payload_var = IntPtrAdd(cage_base, payload);
+    Goto(&done);
+  }
+  BIND(&done);
+  payload = payload_var.value();
+  return ReinterpretCast<RawPtrT>(payload);
 #else
   return LoadObjectField<RawPtrT>(object, offset);
 #endif  // V8_COMPRESS_POINTERS
@@ -9593,7 +9631,7 @@ TNode<Uint16T> CodeStubAssembler::StringCharCodeAt(TNode<String> string,
   const TNode<UintPtrT> offset =
       UintPtrAdd(index, Unsigned(to_direct.offset()));
   const TNode<BoolT> is_one_byte = to_direct.IsOneByte();
-  const TNode<RawPtrT> string_data = to_direct.PointerToData(&if_runtime);
+  const TNode<RawPtrT> string_data = to_direct.PointerToData();
 
   // Check if the {string} is a TwoByteSeqString or a OneByteSeqString.
   Branch(is_one_byte, &if_stringisonebyte, &if_stringistwobyte);
@@ -9707,6 +9745,7 @@ TNode<String> ToDirectStringAssembler::TryToDirect(Label* if_bailout) {
   Label if_isthin(this);
   Label out(this);
 
+  Comment("ToDirectStringAssembler::TryToDirect");
 #if V8_STATIC_ROOTS_BOOL
   // The seq string check is in the dispatch.
   Goto(&dispatch);
@@ -9892,12 +9931,15 @@ TNode<BoolT> ToDirectStringAssembler::IsOneByte() {
 #endif
 }
 
-TNode<RawPtrT> ToDirectStringAssembler::TryToSequential(
-    StringPointerKind ptr_kind, Label* if_bailout) {
+TNode<RawPtrT> ToDirectStringAssembler::ToSequential(
+    StringPointerKind ptr_kind) {
+  Comment("ToDirectStringAssembler::ToSequential");
   CHECK(ptr_kind == PTR_TO_DATA || ptr_kind == PTR_TO_STRING);
 
   TVARIABLE(RawPtrT, var_result);
-  Label out(this), if_issequential(this), if_isexternal(this, Label::kDeferred);
+  Label out(this), if_issequential(this), if_isexternal(this, Label::kDeferred),
+      if_isuncached(this, Label::kDeferred), have_data(this);
+  TVARIABLE(RawPtrT, var_data);
   Branch(is_external(), &if_isexternal, &if_issequential);
 
   BIND(&if_issequential);
@@ -9918,14 +9960,33 @@ TNode<RawPtrT> ToDirectStringAssembler::TryToSequential(
   BIND(&if_isexternal);
   {
 #if V8_STATIC_ROOTS_BOOL
-    GotoIf(IsUncachedExternalStringMap(var_map_.value()), if_bailout);
+    GotoIf(IsUncachedExternalStringMap(var_map_.value()), &if_isuncached);
 #else
     GotoIf(IsUncachedExternalStringInstanceType(var_instance_type_.value()),
-           if_bailout);
+           &if_isuncached);
 #endif
+    var_data = LoadExternalStringResourceDataPtr(CAST(var_string_.value()));
+    Goto(&have_data);
 
-    TNode<String> string = var_string_.value();
-    TNode<RawPtrT> result = LoadExternalStringResourceDataPtr(CAST(string));
+    // An uncached external string has no data pointer to load, so ask the
+    // resource. The result is only stable until the end of the current
+    // top-level task, see ExternalStringResourceBase::IsCacheable.
+    BIND(&if_isuncached);
+    {
+      Label if_isonebyte(this), if_istwobyte(this);
+      Branch(IsOneByte(), &if_isonebyte, &if_istwobyte);
+      BIND(&if_isonebyte);
+      var_data = ReinterpretCast<RawPtrT>(
+          ExternalOneByteStringGetChars(CAST(var_string_.value())));
+      Goto(&have_data);
+      BIND(&if_istwobyte);
+      var_data = ReinterpretCast<RawPtrT>(
+          ExternalTwoByteStringGetChars(CAST(var_string_.value())));
+      Goto(&have_data);
+    }
+
+    BIND(&have_data);
+    TNode<RawPtrT> result = var_data.value();
     if (ptr_kind == PTR_TO_STRING) {
       result = RawPtrSub(result,
                          IntPtrConstant(OFFSET_OF_DATA_START(SeqOneByteString) -
@@ -20910,14 +20971,6 @@ TNode<Smi> CodeStubAssembler::InitializeAndMaybeRefillMathRandom(
   return CAST(CallCFunction(initialize_and_maybe_refill_math_random,
                             type_tagged, std::make_pair(type_ptr, isolate_ptr),
                             std::make_pair(type_tagged, native_context)));
-}
-
-TNode<String> CodeStubAssembler::TaggedToDirectString(TNode<Object> value,
-                                                      Label* fail) {
-  ToDirectStringAssembler to_direct(state(), CAST(value));
-  to_direct.TryToDirect(fail);
-  to_direct.PointerToData(fail);
-  return CAST(value);
 }
 
 PrototypeCheckAssembler::PrototypeCheckAssembler(

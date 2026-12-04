@@ -304,8 +304,7 @@ class NodeRanges {
     }
     if (narrowed_range.is_empty()) {
       // An empty narrowing means the guarded edge is unreachable or the check
-      // always deopts. Keep the wider range, since consumers would treat an
-      // empty one as below every bound.
+      // always deopts; keep the wider range.
       TRACE_RANGE("Failed narrowing update in Block b"
                   << block->id() << ": " << PrintNodeBrief(node)
                   << ", to: " << narrowed_range);
@@ -543,7 +542,12 @@ class RangeProcessor {
     UnionUpdateUint32(node, Range::Intersect(r, node->range()));
     return ProcessResult::kContinue;
   }
-  ProcessResult Process(TruncateUint32ToInt32* node, const ProcessingState&) {
+  ProcessResult Process(UnsafeUint32ToInt32* node, const ProcessingState&) {
+    UnionUpdate(
+        node, Range::Intersect(Get(node->input_node(0)), Range(0, INT32_MAX)));
+    return ProcessResult::kContinue;
+  }
+  ProcessResult Process(BitcastUint32ToInt32* node, const ProcessingState&) {
     Range r = Get(node->input_node(0));
     UnionUpdate(node, Range(0, INT32_MAX).contains(r) ? r : Range::Int32());
     return ProcessResult::kContinue;

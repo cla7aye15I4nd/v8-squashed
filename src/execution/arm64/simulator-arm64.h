@@ -12,6 +12,7 @@
 
 #include <stdarg.h>
 
+#include <array>
 #include <atomic>
 #include <vector>
 
@@ -390,6 +391,16 @@ class SimRegisterBase {
     NotifyRegisterWrite();
   }
 
+  // Clear the bytes of the register from offset onwards, leaving the ones
+  // below it unchanged.
+  void ClearFrom(unsigned offset) {
+    DCHECK_LE(offset, static_cast<unsigned>(kSizeInBytes));
+    if (offset < static_cast<unsigned>(kSizeInBytes)) {
+      memset(value_ + offset, 0, kSizeInBytes - offset);
+      NotifyRegisterWrite();
+    }
+  }
+
   template <typename T>
   T Get(int lane = 0) const {
     T result;
@@ -571,10 +582,7 @@ class LogicVRegister {
   // When setting a result in a register of size less than Q, the top bits of
   // the Q register must be cleared.
   void ClearForWrite(VectorFormat vform) const {
-    unsigned size = RegisterSizeInBytesFromFormat(vform);
-    for (unsigned i = size; i < kQRegSize; i++) {
-      SetUint(kFormat16B, i, 0);
-    }
+    register_.ClearFrom(RegisterSizeInBytesFromFormat(vform));
   }
 
   // Saturation state for each lane of a vector.
@@ -1514,6 +1522,27 @@ class Simulator : public SimulatorBase {
     return HasTBI(ptr, type) ? 55 : 63;
   }
 
+  // Remembers recently computed pointer authentication codes. Functions sign
+  // their return address on entry and authenticate the same address with the
+  // same stack pointer when they return, so most codes are needed twice.
+  class PACCache {
+   public:
+    V8_EXPORT_PRIVATE uint64_t ComputePAC(uint64_t data, uint64_t context,
+                                          PACKey key);
+
+   private:
+    struct Entry {
+      uint64_t data;
+      uint64_t context;
+      uint64_t key_high;
+      uint64_t key_low;
+      uint64_t pac;
+      bool valid = false;
+    };
+    static constexpr int kSizeLog2 = 6;
+    std::array<Entry, 1 << kSizeLog2> entries_{};
+  };
+
   // Armv8.3 Pointer authentication helpers.
   V8_EXPORT_PRIVATE static uint64_t CalculatePACMask(uint64_t ptr,
                                                      PointerType type,
@@ -1521,9 +1550,11 @@ class Simulator : public SimulatorBase {
   V8_EXPORT_PRIVATE static uint64_t ComputePAC(uint64_t data, uint64_t context,
                                                PACKey key);
   V8_EXPORT_PRIVATE static uint64_t AuthPAC(uint64_t ptr, uint64_t context,
-                                            PACKey key, PointerType type);
+                                            PACKey key, PointerType type,
+                                            PACCache* cache = nullptr);
   V8_EXPORT_PRIVATE static uint64_t AddPAC(uint64_t ptr, uint64_t context,
-                                           PACKey key, PointerType type);
+                                           PACKey key, PointerType type,
+                                           PACCache* cache = nullptr);
   V8_EXPORT_PRIVATE static uint64_t StripPAC(uint64_t ptr, PointerType type);
 
  protected:
@@ -2608,6 +2639,8 @@ class Simulator : public SimulatorBase {
   LocalMonitor local_monitor_;
   GlobalMonitor::Processor global_monitor_processor_;
   GlobalMonitor* global_monitor_;
+
+  PACCache pac_cache_;
 
  private:
   void Init(FILE* stream);

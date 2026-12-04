@@ -643,10 +643,9 @@ void Builtins::Generate_ResumeGeneratorTrampoline(MacroAssembler* masm) {
   // -----------------------------------
   // Store input value into generator object.
   __ StoreTaggedField(
-      r2, FieldMemOperand(r3, offsetof(JSGeneratorObject, input_or_debug_pos_)),
-      r0);
-  __ RecordWriteField(r3, offsetof(JSGeneratorObject, input_or_debug_pos_), r2,
-                      r5, kLRHasNotBeenSaved, SaveFPRegsMode::kIgnore);
+      r2, FieldMemOperand(r3, offsetof(JSGeneratorObject, input_)), r0);
+  __ RecordWriteField(r3, offsetof(JSGeneratorObject, input_), r2, r5,
+                      kLRHasNotBeenSaved, SaveFPRegsMode::kIgnore);
   // Check that r3 is still valid, RecordWrite might have clobbered it.
   __ AssertGeneratorObject(r3);
 
@@ -1222,20 +1221,21 @@ static void AdvanceBytecodeOffsetOrReturn(MacroAssembler* masm,
                 static_cast<int>(interpreter::Bytecode::kDebugBreakExtraWide));
   __ CmpS64(bytecode, Operand(0x3));
   __ bgt(&process_bytecode);
+  // The code to load the next bytecode is common to both wide and extra wide.
+  // We can hoist them up here. AddS64 has to happen before tmll since it
+  // modifies the condition code.
+  __ AddS64(bytecode_offset, bytecode_offset, Operand(1));
   __ tmll(bytecode, Operand(0x1));
+  __ LoadU8(bytecode, MemOperand(bytecode_array, bytecode_offset));
   __ bne(&extra_wide);
 
-  // Load the next bytecode and update table to the wide scaled table.
-  __ AddS64(bytecode_offset, bytecode_offset, Operand(1));
-  __ LoadU8(bytecode, MemOperand(bytecode_array, bytecode_offset));
+  // Update table to the wide scaled table.
   __ AddS64(bytecode_size_table, bytecode_size_table,
             Operand(kByteSize * interpreter::Bytecodes::kBytecodeCount));
   __ b(&process_bytecode);
 
   __ bind(&extra_wide);
-  // Load the next bytecode and update table to the extra wide scaled table.
-  __ AddS64(bytecode_offset, bytecode_offset, Operand(1));
-  __ LoadU8(bytecode, MemOperand(bytecode_array, bytecode_offset));
+  // Update table to the extra wide scaled table.
   __ AddS64(bytecode_size_table, bytecode_size_table,
             Operand(2 * kByteSize * interpreter::Bytecodes::kBytecodeCount));
 
@@ -1357,6 +1357,7 @@ void Builtins::Generate_BaselineOutOfLinePrologue(MacroAssembler* masm) {
     Register sp_minus_frame_size = r1;
     Register interrupt_limit = r0;
     __ SubS64(sp_minus_frame_size, sp, frame_size);
+    __ blt(&call_stack_guard);
     __ LoadStackLimit(interrupt_limit, StackLimitKind::kInterruptStackLimit);
     __ CmpU64(sp_minus_frame_size, interrupt_limit);
     __ blt(&call_stack_guard);
@@ -1532,6 +1533,7 @@ void Builtins::Generate_InterpreterEntryTrampoline(
 
     // Do a stack check to ensure we don't go over the limit.
     __ SubS64(r8, sp, r8);
+    __ blt(&stack_overflow);
     __ CmpU64(r8, __ StackLimitAsMemOperand(StackLimitKind::kRealStackLimit));
     __ blt(&stack_overflow);
 
@@ -3594,7 +3596,7 @@ void Generate_WasmResumeHelper(MacroAssembler* masm, wasm::OnResume on_resume) {
   // Set a sentinel value for the spill slots visited by the GC.
   ResetWasmJspiFrameStackSlots(masm);
 
-  regs.ResetExcept(closure);
+  regs.ResetExcept(closure, kContextRegister);
 
   // -------------------------------------------
   // Load suspender from closure.
@@ -3614,7 +3616,7 @@ void Generate_WasmResumeHelper(MacroAssembler* masm, wasm::OnResume on_resume) {
   __ LoadTaggedField(
       suspender, FieldMemOperand(resume_data,
                                  offsetof(WasmResumeData, trusted_suspender_)));
-  regs.ResetExcept(suspender);
+  regs.ResetExcept(suspender, kContextRegister);
 
   // -------------------------------------------
   // Save current state.
@@ -3630,9 +3632,11 @@ void Generate_WasmResumeHelper(MacroAssembler* masm, wasm::OnResume on_resume) {
   __ LoadU64(target_stack,
              FieldMemOperand(suspender, offsetof(WasmSuspenderObject, stack_)));
 
+  // Preserve kContextRegister across SwitchStacks; the kThrow path passes it to
+  // Runtime::kThrow (which needs a valid context for Isolate::Throw/debugger).
   SwitchStacks(masm, ExternalReference::wasm_resume_jspi_stack(), target_stack,
-               &suspend, suspender, {target_stack});
-  regs.ResetExcept(target_stack);
+               &suspend, suspender, {target_stack, kContextRegister});
+  regs.ResetExcept(target_stack, kContextRegister);
 
   // -------------------------------------------
   // Load state from target jmpbuf (longjmp).
@@ -3650,6 +3654,10 @@ void Generate_WasmResumeHelper(MacroAssembler* masm, wasm::OnResume on_resume) {
     // Pop this frame now. The unwinder expects that the first WASM_JSPI
     // frame is the outermost one.
     __ LeaveFrame(StackFrame::WASM_JSPI);
+    // Enter an INTERNAL frame so Runtime::kThrow sees a valid frame for
+    // WasmReject while keeping WasmToJsWrapper's return PC paired with its
+    // frame.
+    __ EnterFrame(StackFrame::INTERNAL);
     // Forward the onRejected value to kThrow.
     __ Push(kReturnRegister0);
     __ CallRuntime(Runtime::kThrow);
@@ -4174,13 +4182,11 @@ void JSToWasmWrapperHelper(MacroAssembler* masm, wasm::Promise mode) {
       __ SubS64(total_space, total_space, Operand(stack_params_offset));
       __ AddS64(total_space, total_space, return_space);
 
-      // Compare sp - total_space with the real stack limit.
-      // Note: sp - total_space will not underflow because sp is a valid stack
-      // pointer (far above 0) and total_space is bounded by Wasm limits (~tens
-      // of KiB). Thus, the unsigned comparison (lo) against the real stack
-      // limit is safe.
+      // Compare sp - total_space with the real stack limit, checking for
+      // unsigned underflow.
       Register hypothetical_sp = total_space;
       __ SubS64(hypothetical_sp, sp, total_space);
+      __ blt(&stack_overflow);
 
       DEFINE_SCOPED(stack_limit);
       __ LoadStackLimit(stack_limit, StackLimitKind::kRealStackLimit);

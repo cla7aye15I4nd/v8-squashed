@@ -74,6 +74,7 @@
   'regress/regress-570558888': [PASS, ['not memory_corruption_api', SKIP]],
   'regress/regress-576575667': [PASS, ['not memory_corruption_api', SKIP]],
   'regress/regress-590064409': [PASS, ['not memory_corruption_api', SKIP]],
+  'regress/regress-592783266': [PASS, ['not memory_corruption_api', SKIP]],
   'regress/regress-api-function-with-user-script': [PASS, ['not memory_corruption_api', SKIP]],
   'regress/regress-crbug-568986689': [PASS, ['not memory_corruption_api', SKIP]],
 }],  # ALWAYS
@@ -296,9 +297,9 @@
 }], # stress_js_bg_compile_wasm_code_gc
 
 ##############################################################################
-['variant == always_sparkplug or variant == always_sparkplug_and_stress_regexp_jit', {
+['variant == always_sparkplug or variant == always_sparkplug_and_stress_regexp_jit or variant == sparkplug_reg_cache', {
   'debugger/regress-532099983': [SKIP],
-}],  # variant == always_sparkplug or variant == always_sparkplug_and_stress_regexp_jit
+}],  # variant == always_sparkplug or variant == always_sparkplug_and_stress_regexp_jit or variant == sparkplug_reg_cache
 
 ##############################################################################
 ['variant == stress_concurrent_allocation', {

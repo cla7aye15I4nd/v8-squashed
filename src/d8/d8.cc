@@ -86,6 +86,7 @@
 #include "src/parsing/parsing.h"
 #include "src/parsing/scanner-character-streams.h"
 #include "src/profiler/profile-generator.h"
+#include "src/runtime/runtime.h"
 #include "src/sandbox/trap-fuzzer.h"
 #include "src/snapshot/code-serializer.h"
 #include "src/snapshot/snapshot.h"
@@ -5190,6 +5191,9 @@ Local<ObjectTemplate> Shell::CreateGlobalTemplate(Isolate* isolate) {
                        FunctionTemplate::New(isolate, RequestAnimationFrame));
   global_template->Set(isolate, "cancelAnimationFrame",
                        FunctionTemplate::New(isolate, ClearTimeout));
+  global_template->SetIntrinsicDataProperty(
+      String::NewFromUtf8Literal(isolate, "queueMicrotask"),
+      v8::kGlobalQueueMicrotask, v8::None);
 
   // Some Emscripten-generated code tries to call 'quit', which in turn would
   // call C's exit(). This would lead to memory leaks, because there is no way
@@ -7702,6 +7706,8 @@ bool Shell::SetOptions(int argc, char* argv[]) {
 #endif  // V8_ENABLE_WEBASSEMBLY
     } else if (FlagMatches("--expose-fast-api", &argv[i])) {
       options.expose_fast_api = true;
+    } else if (FlagMatches("--print-fuzzing-natives", &argv[i])) {
+      options.print_fuzzing_natives = true;
     } else {
 #ifdef V8_TARGET_OS_WIN
       Shell::PreProcessUnicodeFilenameArg(argv, i);
@@ -8657,6 +8663,13 @@ int Shell::Main(int argc, char* argv[]) {
 #endif  // defined(V8_ENABLE_PARTITION_ALLOC)
 
   if (!v8::Shell::SetOptions(argc, argv)) return 1;
+
+  if (options.print_fuzzing_natives) {
+    i::FlagList::EnforceFlagImplications();
+    i::StdoutStream os;
+    i::Runtime::PrintFuzzingNatives(os);
+    return 0;
+  }
 
 #ifdef V8_ENABLE_HARDWARE_WATCHPOINT_SUPPORT
   if (v8::Shell::options.memory_corruption_via_watchpoints) {

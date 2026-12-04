@@ -2,9 +2,13 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <atomic>
 #include <memory>
+#include <thread>  // NOLINT(build/c++11)
+#include <vector>
 
 #include "include/cppgc/allocation.h"
+#include "include/cppgc/cross-thread-persistent.h"
 #include "include/cppgc/explicit-management.h"
 #include "include/cppgc/garbage-collected.h"
 #include "include/cppgc/heap-consistency.h"
@@ -19,6 +23,7 @@
 #include "include/v8-object.h"
 #include "include/v8-traced-handle.h"
 #include "src/api/api-inl.h"
+#include "src/base/platform/semaphore.h"
 #include "src/common/globals.h"
 #include "src/flags/flags.h"
 #include "src/heap/cppgc-internal/heap-object-header.h"
@@ -792,44 +797,6 @@ TEST_F(UnifiedHeapTest, WrapperWithTracedReferenceData) {
   }
 }
 
-TEST_F(UnifiedHeapTest, CppgcSweepingDuringMinorV8Sweeping) {
-  if (!v8_flags.minor_ms) return;
-  if (v8_flags.single_generation) return;
-  // Heap verification finalizes sweeping in the atomic pause.
-  if (v8_flags.verify_heap) return;
-  bool single_threaded_gc_flag = v8_flags.single_threaded_gc;
-  // Single threaded gc force non-concurrent sweeping in cppgc, which makes
-  // CppHeap bail out of `FinishSweepingIfOutOfWork`.
-  v8_flags.single_threaded_gc.Set(true);
-  ManualGCScope manual_gc(isolate());
-  Heap* heap = isolate()->heap();
-  CppHeap* cppheap = heap->cpp_heap();
-  cppheap->UpdateGCCapabilitiesFromFlagsForTesting();
-  heap->CollectGarbage(AllocationSpace::OLD_SPACE,
-                       GarbageCollectionReason::kTesting,
-                       GCCallbackFlags::kNoGCCallbackFlags);
-  CHECK(heap->sweeping_in_progress());
-  CHECK(cppheap->sweeper().IsSweepingInProgress());
-  heap->EnsureSweepingCompleted(Heap::SweepingForcedFinalizationMode::kV8Only,
-                                CompleteSweepingReason::kTesting);
-  CHECK(!heap->sweeping_in_progress());
-  CHECK(cppheap->sweeper().IsSweepingInProgress());
-  heap->CollectGarbage(AllocationSpace::NEW_SPACE,
-                       GarbageCollectionReason::kTesting,
-                       GCCallbackFlags::kNoGCCallbackFlags);
-  CHECK(!heap->major_sweeping_in_progress());
-  CHECK(heap->minor_sweeping_in_progress());
-  CHECK(cppheap->sweeper().IsSweepingInProgress());
-  cppheap->sweeper().FinishIfRunning();
-  CHECK(!heap->major_sweeping_in_progress());
-  CHECK(heap->minor_sweeping_in_progress());
-  CHECK(!cppheap->sweeper().IsSweepingInProgress());
-  heap->EnsureSweepingCompleted(
-      Heap::SweepingForcedFinalizationMode::kUnifiedHeap,
-      CompleteSweepingReason::kTesting);
-  v8_flags.single_threaded_gc.Set(single_threaded_gc_flag);
-}
-
 #ifdef V8_ENABLE_ALLOCATION_TIMEOUT
 struct RandomGCIntervalTestSetter {
   RandomGCIntervalTestSetter() {
@@ -992,6 +959,32 @@ TEST_F(UnifiedHeapTest, TriggerGCWithNoIncrementalMarking) {
   EXPECT_GT(heap()->ms_count(), initial_gc_count)
       << "GC should have been triggered when allocation limits are reached "
          "even without incremental marking";
+}
+
+TEST_F(UnifiedHeapTest,
+       CollectAllAvailableGarbageWithConcurrentCrossThreadPersistents) {
+  auto* wrappable = cppgc::MakeGarbageCollected<Wrappable>(allocation_handle());
+  cppgc::subtle::CrossThreadPersistent<Wrappable> seed(wrappable);
+
+  v8::base::Semaphore started(0);
+  std::atomic<bool> stop{false};
+  std::thread mutator([&seed, &started, &stop] {
+    constexpr size_t kBatchSize = 512;
+    std::vector<cppgc::subtle::CrossThreadPersistent<Wrappable>> batch;
+    batch.reserve(kBatchSize);
+    started.Signal();
+    while (!stop.load(std::memory_order_relaxed)) {
+      batch.assign(kBatchSize, seed);
+      batch.clear();
+    }
+  });
+
+  started.Wait();
+  for (int i = 0; i < 5; ++i) {
+    InvokeMemoryReducingMajorGCs();
+  }
+  stop.store(true, std::memory_order_relaxed);
+  mutator.join();
 }
 
 }  // namespace v8::internal

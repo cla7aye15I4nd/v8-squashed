@@ -4332,6 +4332,7 @@ TEST_F(DebugTest, DebugBreakOffThreadTerminate) {
   env.isolate()->RequestInterrupt(BreakRightNow, nullptr);
   CompileRun("while (true);");
   CHECK(try_catch.HasTerminated());
+  env.isolate()->CancelTerminateExecution();
 }
 
 // This tag value has been picked arbitrarily between 0 and
@@ -6282,8 +6283,9 @@ TEST_F(DebugTest, TerminateOnResumeAtBreakpoint) {
     CHECK(val.IsEmpty());
     CHECK(try_catch.HasTerminated());
     CHECK_EQ(delegate.break_count(), 1);
+    env.isolate()->CancelTerminateExecution();
   }
-  // Exiting the TryCatch brought the isolate back to a state where JavaScript
+  // Canceling termination brought the isolate back to a state where JavaScript
   // can be executed.
   ExpectInt32("1 + 1", 2);
   v8::debug::SetDebugDelegate(env.isolate(), nullptr);
@@ -6336,8 +6338,9 @@ TEST_F(DebugTest, TerminateOnResumeRunMicrotaskAtBreakpoint) {
     CHECK(try_catch.HasTerminated());
     CHECK_EQ(delegate.break_count(), 1);
     CHECK(microtask_one_ran);
+    env.isolate()->CancelTerminateExecution();
   }
-  // Exiting the TryCatch brought the isolate back to a state where JavaScript
+  // Canceling termination brought the isolate back to a state where JavaScript
   // can be executed.
   ExpectInt32("1 + 1", 2);
   v8::debug::SetDebugDelegate(env.isolate(), nullptr);
@@ -6372,8 +6375,9 @@ TEST_F(DebugTest, TerminateOnResumeRunJavaScriptAtBreakpoint) {
     CHECK(val.IsEmpty());
     CHECK(try_catch.HasTerminated());
     CHECK_EQ(delegate.break_count(), 1);
+    env.isolate()->CancelTerminateExecution();
   }
-  // Exiting the TryCatch brought the isolate back to a state where JavaScript
+  // Canceling termination brought the isolate back to a state where JavaScript
   // can be executed.
   ExpectInt32("1 + 1", 2);
   ExpectInt32("globalVariable", 1);
@@ -6403,8 +6407,9 @@ TEST_F(DebugTest, TerminateOnResumeAtException) {
     CHECK(try_catch.HasTerminated());
     CHECK_EQ(delegate.break_count(), 0);
     CHECK_EQ(delegate.exception_thrown_count(), 1);
+    env.isolate()->CancelTerminateExecution();
   }
-  // Exiting the TryCatch brought the isolate back to a state where JavaScript
+  // Canceling termination brought the isolate back to a state where JavaScript
   // can be executed.
   ExpectInt32("1 + 1", 2);
   v8::debug::SetDebugDelegate(env.isolate(), nullptr);
@@ -6427,8 +6432,9 @@ TEST_F(DebugTest, TerminateOnResumeAtBreakOnEntry) {
     CHECK(val.IsEmpty());
     CHECK(try_catch.HasTerminated());
     CHECK_EQ(delegate.exception_thrown_count(), 0);
+    env.isolate()->CancelTerminateExecution();
   }
-  // Exiting the TryCatch brought the isolate back to a state where JavaScript
+  // Canceling termination brought the isolate back to a state where JavaScript
   // can be executed.
   ExpectInt32("1 + 1", 2);
   v8::debug::SetDebugDelegate(env.isolate(), nullptr);
@@ -6455,8 +6461,9 @@ TEST_F(DebugTest, TerminateOnResumeAtBreakOnEntryUserDefinedFunction) {
     CHECK(val.IsEmpty());
     CHECK(try_catch.HasTerminated());
     CHECK_EQ(delegate.exception_thrown_count(), 0);
+    env.isolate()->CancelTerminateExecution();
   }
-  // Exiting the TryCatch brought the isolate back to a state where JavaScript
+  // Canceling termination brought the isolate back to a state where JavaScript
   // can be executed.
   ExpectInt32("1 + 1", 2);
   v8::debug::SetDebugDelegate(env.isolate(), nullptr);
@@ -6482,8 +6489,9 @@ TEST_F(DebugTest, TerminateOnResumeAtUnhandledRejection) {
     CHECK(try_catch.HasTerminated());
     CHECK_EQ(delegate.break_count(), 0);
     CHECK_EQ(delegate.exception_thrown_count(), 1);
+    env.isolate()->CancelTerminateExecution();
   }
-  // Exiting the TryCatch brought the isolate back to a state where JavaScript
+  // Canceling termination brought the isolate back to a state where JavaScript
   // can be executed.
   ExpectInt32("1 + 1", 2);
   v8::debug::SetDebugDelegate(env.isolate(), nullptr);
@@ -6620,6 +6628,7 @@ TEST_F(DebugTest, TerminateOnResumeFromMicrotask) {
     CHECK(try_catch.HasTerminated());
     CHECK_EQ(delegate.break_count(), 0);
     CHECK_EQ(delegate.exception_thrown_count(), 1);
+    env.isolate()->CancelTerminateExecution();
   }
   ExpectInt32("1 + 1", 2);
   v8::debug::SetDebugDelegate(env.isolate(), nullptr);
@@ -6698,8 +6707,9 @@ TEST_F(DebugTest, TerminateOnResumeFromOtherThread) {
     CHECK(val.IsEmpty());
     CHECK(try_catch.HasTerminated());
     CHECK_EQ(delegate.break_count(), 1);
+    env.isolate()->CancelTerminateExecution();
   }
-  // Exiting the TryCatch brought the isolate back to a state where JavaScript
+  // Canceling termination brought the isolate back to a state where JavaScript
   // can be executed.
   ExpectInt32("1 + 1", 2);
   v8::debug::SetDebugDelegate(env.isolate(), nullptr);
@@ -6753,8 +6763,9 @@ TEST_F(DebugTest, TerminateOnResumeAtInterruptFromOtherThread) {
     CHECK(val.IsEmpty());
     CHECK(try_catch.HasTerminated());
     CHECK_EQ(delegate.break_count(), 1);
+    env.isolate()->CancelTerminateExecution();
   }
-  // Exiting the TryCatch brought the isolate back to a state where JavaScript
+  // Canceling termination brought the isolate back to a state where JavaScript
   // can be executed.
   ExpectInt32("1 + 1", 2);
   v8::debug::SetDebugDelegate(env.isolate(), nullptr);
@@ -7695,6 +7706,38 @@ std::string RunStepOverEnterFunctionsGenerator() {
 TEST_F(DebugTest, StepOverEnterFunctionsGenerator) {
   CHECK_EQ("G:4:2 G:5:2 G:6:2 G:6:11 F:12:2 F:12:11 :0:3 ",
            RunStepOverEnterFunctionsGenerator());
+}
+
+std::string RunStepOverEnterFunctionsGeneratorThrow() {
+  LocalContext env;
+  v8::Isolate* isolate = env.isolate();
+  v8::HandleScope scope(isolate);
+  StepOverEnterFunctionsDelegate delegate(isolate, true);
+  v8::debug::SetDebugDelegate(isolate, &delegate);
+  CompileRun(
+      "function* T() {\n"    // 0: Entered.
+      "  try {\n"            // 1
+      "    yield 1;\n"       // 2
+      "  } catch (e) {\n"    // 3
+      "    return e;\n"      // 4
+      "  }\n"                // 5
+      "}\n"                  // 6
+      "function F() {\n"     // 7
+      "  var g = T();\n"     // 8
+      "  g.next();\n"        // 9
+      "  debugger;\n"        // 10
+      "  g.throw('err');\n"  // 11
+      "  return 0;\n"        // 12
+      "}\n");                // 13
+  CompileRun("F()");
+  v8::debug::SetDebugDelegate(isolate, nullptr);
+  CheckDebuggerUnloaded();
+  return delegate.pauses();
+}
+
+TEST_F(DebugTest, StepOverEnterFunctionsGeneratorThrow) {
+  CHECK_EQ("F:10:2 F:11:4 T:4:4 T:4:13 F:12:2 F:12:11 :0:3 ",
+           RunStepOverEnterFunctionsGeneratorThrow());
 }
 
 }  // namespace

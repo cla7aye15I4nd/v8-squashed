@@ -528,14 +528,11 @@ class TurboshaftGraphBuildingInterface
     __ Goto(loop);
     __ Bind(loop);
 
-    bool can_be_innermost = false;  // unused
     BitVector* assigned = WasmDecoder<ValidationTag>::AnalyzeLoopAssignment(
-        decoder, decoder->pc(), decoder->num_locals(), decoder->zone(),
-        &can_be_innermost);
+        decoder, decoder->pc(), decoder->num_locals(), decoder->zone());
     block->assigned = assigned;
 
-    for (uint32_t i = 0; i < decoder->num_locals(); i++) {
-      if (!assigned->Contains(i)) continue;
+    for (int i : *assigned) {
       OpIndex phi = __ PendingLoopPhi(
           ssa_env_[i], RepresentationFor(decoder->local_type(i)));
       ssa_env_[i] = phi;
@@ -858,8 +855,6 @@ class TurboshaftGraphBuildingInterface
           }
           for (auto it = block->assigned->begin(); it != block->assigned->end();
                ++it, ++to) {
-            // The last bit represents the instance cache.
-            if (*it == static_cast<int>(ssa_env_.size())) break;
             PendingLoopPhiOp& pending_phi = to->Cast<PendingLoopPhiOp>();
             OpIndex replaced = __ output_graph().Index(*to);
             __ output_graph().Replace<compiler::turboshaft::PhiOp>(
@@ -8601,21 +8596,30 @@ class TurboshaftGraphBuildingInterface
   }
 
  private:
-  void MaybeSetPositionToParent(OpIndex call,
-                                CheckForException check_for_exception) {
-    // For tail calls that we transform to regular calls, we need to set the
-    // call's position to that of the inlined call node to get correct stack
-    // traces.
-    // In unreachable code the call is non-existent (OpIndex::Invalid()), so
-    // there is no operation to attach a position to.
-    if (check_for_exception == CheckForException::kCatchInParentFrame &&
-        !__ generating_unreachable_operations()) {
-      __ output_graph().operation_origins()[call] = WasmPositionToOpIndex(
+  OpIndex CallWithMaybeParentPosition(V<CallTarget> callee,
+                                      base::Vector<const OpIndex> args,
+                                      const TSCallDescriptor* descriptor,
+                                      CheckForException check_for_exception,
+                                      OpEffects effects) {
+    if (check_for_exception == CheckForException::kCatchInParentFrame) {
+      // For tail calls that we transform to regular calls, set the origin to
+      // the nearest non-tail inlined call site before emitting the call so
+      // CallOp, CheckExceptionOp, and DidntThrowOp (not just a multi-value
+      // MakeTupleOp wrapper) all receive the parent's source position.
+      DCHECK(mode_ == kInlinedUnhandled || mode_ == kInlinedWithCatch);
+      DCHECK(parent_position_.IsKnown());
+      OpIndex saved_origin = __ current_operation_origin();
+      __ SetCurrentOrigin(WasmPositionToOpIndex(
           parent_position_.ScriptOffset(),
           parent_position_.InliningId() == SourcePosition::kNotInlined
               ? kNoInliningId
-              : parent_position_.InliningId());
+              : parent_position_.InliningId()));
+      OpIndex call =
+          __ Call(callee, OpIndex::Invalid(), args, descriptor, effects);
+      __ SetCurrentOrigin(saved_origin);
+      return call;
     }
+    return __ Call(callee, OpIndex::Invalid(), args, descriptor, effects);
   }
 
   template <HandleEffects handle_effects = kNo>
@@ -8632,10 +8636,8 @@ class TurboshaftGraphBuildingInterface
         check_for_exception == CheckForException::kCatchInThisFrame;
     if (!handled_in_this_frame && mode_ != kInlinedWithCatch &&
         !handle_effects) {
-      OpIndex call =
-          __ Call(callee, OpIndex::Invalid(), args, descriptor, effects);
-      MaybeSetPositionToParent(call, check_for_exception);
-      return call;
+      return CallWithMaybeParentPosition(callee, args, descriptor,
+                                         check_for_exception, effects);
     }
 
     TSBlock* catch_block = nullptr;
@@ -8654,7 +8656,8 @@ class TurboshaftGraphBuildingInterface
       if (catch_block) {
         scope.emplace(asm_, exception_block);
       }
-      call = __ Call(callee, OpIndex::Invalid(), args, descriptor, effects);
+      call = CallWithMaybeParentPosition(callee, args, descriptor,
+                                         check_for_exception, effects);
       __ Goto(success_block);
     }
 
@@ -8670,8 +8673,6 @@ class TurboshaftGraphBuildingInterface
     }
 
     __ Bind(success_block);
-
-    MaybeSetPositionToParent(call, check_for_exception);
 
     return call;
   }

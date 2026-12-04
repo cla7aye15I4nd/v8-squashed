@@ -606,19 +606,70 @@ std::optional<ValueNode*> MaglevReducer<BaseT>::TryGetConstantAlternative(
 }
 
 template <typename BaseT>
+ReduceResult MaglevReducer<BaseT>::RecordTypeAndStableMap(
+    ValueNode* value, NodeType type,
+    compiler::OptionalMapRef stable_field_map) {
+  DCHECK(!value->Is<VirtualObject>());
+  DCHECK_IMPLIES(stable_field_map.has_value(),
+                 stable_field_map.value().IsJSReceiverMap());
+  DCHECK_IMPLIES(stable_field_map.has_value(),
+                 stable_field_map.value().is_stable());
+  DCHECK_IMPLIES(stable_field_map.has_value(),
+                 type == StaticTypeForMap(stable_field_map.value(), broker()));
+  if (stable_field_map.has_value()) {
+    compiler::ZoneRefSet<Map> maps(stable_field_map.value());
+    KnownMapsMerger<compiler::ZoneRefSet<Map>> merger(broker(), zone(), maps);
+    merger.IntersectWithKnownNodeAspects(value, known_node_aspects());
+    if (merger.intersect_set().is_empty() ||
+        !merger.UpdateKnownNodeAspects(value, known_node_aspects())) {
+      return BuildAbort(AbortReason::kUnreachable);
+    }
+    if (is_turbolev() && !merger.known_maps_are_subset_of_requested_maps()) {
+      RETURN_IF_ABORT(AddNewNode<AssumeMap>({value}, maps));
+    }
+    broker()->dependencies()->DependOnStableMap(stable_field_map.value());
+  } else if (type != NodeType::kUnknown) {
+    RETURN_IF_ABORT(RecordType(value, type));
+  }
+  return ReduceResult::Done();
+}
+
+template <typename BaseT>
 ReduceResult MaglevReducer<BaseT>::BuildLoadTaggedField(
     ValueNode* object, uint32_t offset, NodeType type,
     PropertyConstness constness, PropertyKey key, IsArrayLength is_array_length,
     compiler::OptionalMapRef stable_field_map) {
+  DCHECK_IMPLIES(stable_field_map.has_value(),
+                 stable_field_map.value().IsJSReceiverMap());
+  DCHECK_IMPLIES(stable_field_map.has_value(),
+                 stable_field_map.value().is_stable());
+  DCHECK_IMPLIES(stable_field_map.has_value(),
+                 type == StaticTypeForMap(stable_field_map.value(), broker()));
   if constexpr (ReducerBaseWithAllocationTracking<BaseT>) {
     if (std::optional<ValueNode*> val =
             base_->TryBuildLoadTaggedFieldFromAllocation(object, offset)) {
       DCHECK(!(*val)->is_conversion());
+      // Keep the field's known type and map before folding the load away. If an
+      // unstable allocation map was cleared, an unreachable check for a
+      // different map can read a kConstAfterInit header slot at the same
+      // offset, so `*val` may not match `type` or `stable_field_map`.
+      RETURN_IF_ABORT(RecordTypeAndStableMap(*val, type, stable_field_map));
       return *val;
     }
   }
-  return AddNewNode<LoadTaggedField>({object}, offset, type, constness, key,
-                                     is_array_length, stable_field_map);
+  ValueNode* load;
+  GET_VALUE_OR_ABORT(
+      load, AddNewNode<LoadTaggedField>({object}, offset, type, constness, key,
+                                        is_array_length, stable_field_map));
+  if (stable_field_map.has_value()) {
+    if (!GetOrCreateInfoFor(load)->SetPossibleMaps(
+            PossibleMaps{stable_field_map.value()}, false, type, broker(),
+            known_node_aspects())) {
+      return BuildAbort(AbortReason::kUnreachable);
+    }
+    broker()->dependencies()->DependOnStableMap(stable_field_map.value());
+  }
+  return load;
 }
 
 template <typename BaseT>
@@ -1608,9 +1659,13 @@ ReduceResult MaglevReducer<BaseT>::GetInt32(ValueNode* value,
       return alternative.set_int32(untagged);
     }
     case ValueRepresentation::kUint32: {
-      if (!IsEmptyNodeType(GetType(value)) && node_info->is_smi()) {
+      // Uint32 values statically bounded to [0, INT32_MAX] convert to Int32
+      // losslessly without a runtime range check.
+      if (!IsEmptyNodeType(GetType(value)) &&
+          (node_info->is_smi() ||
+           Range(0, INT32_MAX).contains(value->GetStaticRange()))) {
         return alternative.set_int32(
-            AddNewNodeNoInputConversion<TruncateUint32ToInt32>({value}));
+            AddNewNodeNoInputConversion<UnsafeUint32ToInt32>({value}));
       }
       return alternative.set_int32(
           AddNewNodeNoInputConversion<CheckedUint32ToInt32>({value}));
@@ -1823,7 +1878,7 @@ ReduceResult MaglevReducer<BaseT>::GetTruncatedInt32ForToNumber(
   if (representation == ValueRepresentation::kInt32) return value;
   if (representation == ValueRepresentation::kUint32) {
     // This node is cheap (no code gen, just a bitcast), so don't cache it.
-    return AddNewNodeNoInputConversion<TruncateUint32ToInt32>({value});
+    return AddNewNodeNoInputConversion<BitcastUint32ToInt32>({value});
   }
 
   // Process constants first to avoid allocating NodeInfo for them.
@@ -2599,7 +2654,7 @@ MaybeReduceResult MaglevReducer<BaseT>::TryFoldToBoolean(ValueNode* value) {
       return AddNewNodeNoInputConversion<Float64ToBoolean>({value}, flip);
 
     case ValueRepresentation::kUint32:
-      value = AddNewNodeNoInputConversion<TruncateUint32ToInt32>({value});
+      value = AddNewNodeNoInputConversion<BitcastUint32ToInt32>({value});
       [[fallthrough]];
     case ValueRepresentation::kInt32:
       return AddNewNodeNoInputConversion<Int32ToBoolean>({value}, flip);
@@ -6620,7 +6675,7 @@ VirtualObject* MaglevReducer<BaseT>::CreateJSArrayIterator(
   vobj->set(offsetof(JSArrayIterator, iterated_object_), iterated_object);
   vobj->set(offsetof(JSArrayIterator, next_index_), GetInt32Constant(0));
   vobj->set(offsetof(JSArrayIterator, kind_),
-            GetInt32Constant(static_cast<int>(kind)));
+            GetSmiConstant(static_cast<int>(kind)));
   return vobj;
 }
 
@@ -6924,7 +6979,7 @@ VirtualObject* MaglevReducer<BaseT>::CreateJSGeneratorObject(
   vobj->set(offsetof(JSGeneratorObject, context_), context);
   vobj->set(offsetof(JSGeneratorObject, function_), closure);
   vobj->set(offsetof(JSGeneratorObject, receiver_), receiver);
-  vobj->set(offsetof(JSGeneratorObject, input_or_debug_pos_),
+  vobj->set(offsetof(JSGeneratorObject, input_),
             GetRootConstant(RootIndex::kUndefinedValue));
   vobj->set(offsetof(JSGeneratorObject, resume_mode_),
             GetInt32Constant(JSGeneratorObject::kNext));
@@ -6965,7 +7020,7 @@ VirtualObject* MaglevReducer<BaseT>::CreateJSAsyncFunctionObject(
   vobj->set(offsetof(JSAsyncFunctionObject, context_), context);
   vobj->set(offsetof(JSAsyncFunctionObject, function_), closure);
   vobj->set(offsetof(JSAsyncFunctionObject, receiver_), receiver);
-  vobj->set(offsetof(JSAsyncFunctionObject, input_or_debug_pos_),
+  vobj->set(offsetof(JSAsyncFunctionObject, input_),
             GetRootConstant(RootIndex::kUndefinedValue));
   vobj->set(offsetof(JSAsyncFunctionObject, resume_mode_),
             GetInt32Constant(JSGeneratorObject::kNext));
@@ -7748,15 +7803,14 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceStringPrototypeCharAt(
       SpeculationMode::kDisallowBoundsCheckSpeculation) {
     return Select(
         [&](BranchBuilder& builder) {
-          // Do unsafe conversions of length and index into uint32, to do an
-          // unsigned comparison. The index might actually be a negative signed
-          // value, but this "unsafe" cast will still work, converting it into a
-          // large unsigned value which compares greater than the length.
+          // Reinterpret index as uint32 (wrapping negative values above length)
+          // and convert non-negative length to uint32 for a single unsigned
+          // bounds comparison.
           return BuildBranchIfUint32Compare(
               builder, Operation::kLessThan,
               // 'index' and 'length' are both int32, so no input conversion is
               // needed.
-              AddNewNodeNoInputConversion<UnsafeInt32ToUint32>({index}),
+              AddNewNodeNoInputConversion<BitcastInt32ToUint32>({index}),
               AddNewNodeNoInputConversion<UnsafeInt32ToUint32>({length}));
         },
         [&]() -> ReduceResult { return GetCharAt(); },
@@ -7805,15 +7859,14 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceStringPrototypeCharCodeAt(
       SpeculationMode::kDisallowBoundsCheckSpeculation) {
     return Select(
         [&](BranchBuilder& builder) {
-          // Do unsafe conversions of length and index into uint32, to do an
-          // unsigned comparison. The index might actually be a negative signed
-          // value, but this "unsafe" cast will still work, converting it into a
-          // large unsigned value which compares greater than the length.
+          // Reinterpret index as uint32 (wrapping negative values above length)
+          // and convert non-negative length to uint32 for a single unsigned
+          // bounds comparison.
           return BuildBranchIfUint32Compare(
               builder, Operation::kLessThan,
               // 'index' and 'length' are both int32, so no input conversion is
               // needed.
-              AddNewNodeNoInputConversion<UnsafeInt32ToUint32>({index}),
+              AddNewNodeNoInputConversion<BitcastInt32ToUint32>({index}),
               AddNewNodeNoInputConversion<UnsafeInt32ToUint32>({length}));
         },
         [&]() -> ReduceResult { return BuildGetCharCodeAt(receiver, index); },
@@ -7855,15 +7908,14 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceStringPrototypeCodePointAt(
       SpeculationMode::kDisallowBoundsCheckSpeculation) {
     return Select(
         [&](BranchBuilder& builder) {
-          // Do unsafe conversions of length and index into uint32, to do an
-          // unsigned comparison. The index might actually be a negative signed
-          // value, but this "unsafe" cast will still work, converting it into a
-          // large unsigned value which compares greater than the length.
+          // Reinterpret index as uint32 (wrapping negative values above length)
+          // and convert non-negative length to uint32 for a single unsigned
+          // bounds comparison.
           return BuildBranchIfUint32Compare(
               builder, Operation::kLessThan,
               // 'index' and 'length' are both int32, so no input conversion is
               // needed.
-              AddNewNodeNoInputConversion<UnsafeInt32ToUint32>({index}),
+              AddNewNodeNoInputConversion<BitcastInt32ToUint32>({index}),
               AddNewNodeNoInputConversion<UnsafeInt32ToUint32>({length}));
         },
         [&]() -> ReduceResult { return GetCodePointAt(); },

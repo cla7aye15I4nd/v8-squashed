@@ -277,7 +277,8 @@ class ExceptionHandlerInfo;
   V(UnsafeSmiTagHoleyFloat64)           \
   V(UnsafeSmiTagIntPtr)                 \
   V(UnsafeSmiTagUint32)                 \
-  V(UnsafeSmiUntag)
+  V(UnsafeSmiUntag)                     \
+  V(UnsafeUint32ToInt32)
 
 #define VALUE_NODE_LIST(V)                    \
   V(Identity)                                 \
@@ -372,7 +373,8 @@ class ExceptionHandlerInfo;
   V(TruncateUnsafeNumberOrOddballToInt32)     \
   V(TruncateFloat64ToInt32)                   \
   V(TruncateHoleyFloat64ToInt32)              \
-  V(TruncateUint32ToInt32)                    \
+  V(BitcastUint32ToInt32)                     \
+  V(BitcastInt32ToUint32)                     \
   V(Int32ToUint8Clamped)                      \
   V(Uint32ToUint8Clamped)                     \
   V(Float64ToUint8Clamped)                    \
@@ -675,7 +677,10 @@ constexpr bool IsCommutativeNode(Opcode opcode) {
 }
 constexpr bool IsZeroCostNode(Opcode opcode) {
   switch (opcode) {
-    case Opcode::kTruncateUint32ToInt32:
+    case Opcode::kBitcastUint32ToInt32:
+    case Opcode::kBitcastInt32ToUint32:
+    case Opcode::kUnsafeUint32ToInt32:
+    case Opcode::kUnsafeInt32ToUint32:
     case Opcode::kUnsafeFloat64ToHoleyFloat64:
     case Opcode::kUnsafeHoleyFloat64ToFloat64:
     case Opcode::kIdentity:
@@ -767,7 +772,7 @@ constexpr bool PreservesTaggedKeyedProperties(Opcode opcode) {
 
 constexpr bool IsTruncatingToInt32(Opcode opcode) {
   switch (opcode) {
-    case Opcode::kTruncateUint32ToInt32:
+    case Opcode::kBitcastUint32ToInt32:
     case Opcode::kTruncateFloat64ToInt32:
     case Opcode::kTruncateHoleyFloat64ToInt32:
     case Opcode::kTruncateCheckedNumberAsSafeIntToInt32:
@@ -791,6 +796,9 @@ constexpr bool CanTriggerTruncationPass(Opcode opcode) {
     case Opcode::kCheckedHoleyFloat64ToInt32:
     case Opcode::kUnsafeFloat64ToInt32:
     case Opcode::kUnsafeHoleyFloat64ToInt32:
+    case Opcode::kStoreIntTypedArrayElement:
+    case Opcode::kStoreIntConstantTypedArrayElement:
+    case Opcode::kStoreInt32DataViewElement:
       return true;
     default:
       return false;
@@ -2130,21 +2138,7 @@ class NodeBase : public ZoneObject {
   template <class Derived>
   static Derived* CloneRaw(Derived* src, Zone* zone) {
     static_assert(NodeBase::opcode_of<Derived> != Opcode::kPhi);
-    // TODO(victorgomes): this prefix-size computation is duplicated with
-    // Allocate(); hoist it into a shared helper so the two can't drift apart.
-    constexpr size_t size_before_inputs =
-        ExceptionHandlerInfoSize(Derived::kProperties) +
-        RegisterSnapshotSize(Derived::kProperties) +
-        EagerDeoptInfoSize(Derived::kProperties) +
-        LazyDeoptInfoSize(Derived::kProperties);
-    size_t input_bytes = src->input_count() * sizeof(ValueNode*);
-    size_t size_before_node;
-    if constexpr (Is64()) {
-      size_before_node = size_before_inputs + input_bytes;
-    } else {
-      size_before_node =
-          RoundUp<alignof(Derived)>(size_before_inputs + input_bytes);
-    }
+    const size_t size_before_node = PrefixSize<Derived>(src->input_count());
     const size_t total = size_before_node + sizeof(Derived);
     intptr_t raw =
         reinterpret_cast<intptr_t>(zone->Allocate<NodeWithInlineInputs>(total));
@@ -2516,25 +2510,28 @@ class NodeBase : public ZoneObject {
     return reinterpret_cast<Address>(input_ptr(input_count() - 1));
   }
 
-  template <class Derived, typename... Args>
-  static Derived* Allocate(Zone* zone, size_t input_count, Args&&... args) {
+  template <class Derived>
+  static size_t PrefixSize(size_t input_count) {
     constexpr size_t size_before_inputs =
         ExceptionHandlerInfoSize(Derived::kProperties) +
         RegisterSnapshotSize(Derived::kProperties) +
         EagerDeoptInfoSize(Derived::kProperties) +
         LazyDeoptInfoSize(Derived::kProperties);
-
-    SBXCHECK_LE(input_count, kMaxInputs);
-
     static_assert(IsAligned(size_before_inputs, alignof(ValueNode*)));
     size_t size_before_node =
         size_before_inputs + input_count * sizeof(ValueNode*);
-
     if constexpr (Is64()) {
       DCHECK(IsAligned(size_before_node, alignof(Derived)));
     } else {
       size_before_node = RoundUp<alignof(Derived)>(size_before_node);
     }
+    return size_before_node;
+  }
+
+  template <class Derived, typename... Args>
+  static Derived* Allocate(Zone* zone, size_t input_count, Args&&... args) {
+    SBXCHECK_LE(input_count, kMaxInputs);
+    const size_t size_before_node = PrefixSize<Derived>(input_count);
     const size_t size = size_before_node + sizeof(Derived);
     intptr_t raw_buffer =
         reinterpret_cast<intptr_t>(zone->Allocate<NodeWithInlineInputs>(size));
@@ -2867,6 +2864,8 @@ class ValueNode : public Node {
   int use_count_;
 
  private:
+  friend class NodeBase;  // Preserve `use_count_` in placement-new
+                          // OverwriteWith.
   V8_EXPORT_PRIVATE ValueNode* UnwrapAliasesSlow();
   V8_EXPORT_PRIVATE ValueNode* UnwrapSlow();
 };
@@ -3642,9 +3641,6 @@ class Int32ToBoolean : public FixedInputValueNodeT<1, Int32ToBoolean> {
   DECLARE_UNOP(Int32)
 
   constexpr bool flip() const { return FlipBitField::decode(bitfield()); }
-  void set_flip(bool value) {
-    set_bitfield(FlipBitField::update(bitfield(), value));
-  }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
@@ -3850,9 +3846,6 @@ class Float64ToBoolean : public FixedInputValueNodeT<1, Float64ToBoolean> {
   DECLARE_UNOP(Float64)
 
   constexpr bool flip() const { return FlipBitField::decode(bitfield()); }
-  void set_flip(bool value) {
-    set_bitfield(FlipBitField::update(bitfield(), value));
-  }
 
   void SetValueLocationConstraints();
   void GenerateCode(MaglevAssembler*, const ProcessingState&);
@@ -4434,8 +4427,9 @@ DEFINE_PURE_CONV(ChangeUint32ToHoleyFloat64, Uint32, HoleyFloat64, Number)
 DEFINE_PURE_CONV(ChangeFloat64ToHoleyFloat64, Float64, HoleyFloat64, Number)
 DEFINE_PURE_CONV(UnsafeFloat64ToInt32, Float64, Int32, Number)
 DEFINE_PURE_CONV(UnsafeHoleyFloat64ToInt32, HoleyFloat64, Int32, Number)
-// May wrap negative Int32 inputs to [0x80000000, 0xffffffff].
 DEFINE_PURE_CONV(UnsafeInt32ToUint32, Int32, Uint32, Number,
+                 Range range() const;)
+DEFINE_PURE_CONV(UnsafeUint32ToInt32, Uint32, Int32, Number,
                  Range range() const;)
 DEFINE_PURE_CONV(UnsafeSmiTagInt32, Int32, TaggedValue, Smi)
 DEFINE_PURE_CONV(UnsafeSmiTagFloat64, Float64, TaggedValue, Smi)
@@ -4502,11 +4496,40 @@ DEFINE_CHECKED_CONV(CheckedSmiSizedInt32, Int32, Int32, Smi)
     void GenerateCode(MaglevAssembler*, const ProcessingState&); \
   };
 
-DEFINE_TRUNCATE_NODE(TruncateUint32ToInt32, Uint32, OpProperties::Int32())
 DEFINE_TRUNCATE_NODE(TruncateFloat64ToInt32, Float64, OpProperties::Int32())
 DEFINE_TRUNCATE_NODE(TruncateHoleyFloat64ToInt32, HoleyFloat64,
                      OpProperties::Int32())
 #undef DEFINE_TRUNCATE_NODE
+
+// Not a conversion node: reinterprets Uint32 > INT32_MAX as negative Int32.
+class BitcastUint32ToInt32
+    : public FixedInputValueNodeT<1, BitcastUint32ToInt32> {
+ public:
+  explicit BitcastUint32ToInt32(uint64_t bitfield) : Base(bitfield) {}
+
+  static constexpr OpProperties kProperties = OpProperties::Int32();
+  static_assert(!kProperties.is_conversion());
+  DECLARE_UNOP(Uint32)
+
+  Range range() const;
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+};
+
+// Not a conversion node: reinterprets negative Int32 inputs as Uint32.
+class BitcastInt32ToUint32
+    : public FixedInputValueNodeT<1, BitcastInt32ToUint32> {
+ public:
+  explicit BitcastInt32ToUint32(uint64_t bitfield) : Base(bitfield) {}
+
+  static constexpr OpProperties kProperties = OpProperties::Uint32();
+  static_assert(!kProperties.is_conversion());
+  DECLARE_UNOP(Int32)
+
+  Range range() const;
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+};
 
 class CheckedNumberOrOddballToFloat64
     : public FixedInputValueNodeT<1, CheckedNumberOrOddballToFloat64> {
@@ -5087,10 +5110,8 @@ class GeneratorStore : public VarargsNodeT<2, GeneratorStore> {
   // This ctor is used when for variable input counts.
   // Inputs must be initialized manually.
   GeneratorStore(uint64_t bitfield, ValueNode* context, ValueNode* generator,
-                 int suspend_id, int bytecode_offset)
-      : Base(bitfield),
-        suspend_id_(suspend_id),
-        bytecode_offset_(bytecode_offset) {
+                 int suspend_id)
+      : Base(bitfield), suspend_id_(suspend_id) {
     set_input(kContextIndex, context);
     set_input(kGeneratorIndex, generator);
   }
@@ -5101,7 +5122,6 @@ class GeneratorStore : public VarargsNodeT<2, GeneratorStore> {
   DECLARE_INPUTS(Context, Generator)
 
   int suspend_id() const { return suspend_id_; }
-  int bytecode_offset() const { return bytecode_offset_; }
   // False if the context input is optimized out, which means the context is
   // known to already be in the generator's context_ field.
   bool store_context() const;
@@ -5126,7 +5146,6 @@ class GeneratorStore : public VarargsNodeT<2, GeneratorStore> {
 
  private:
   const int suspend_id_;
-  const int bytecode_offset_;
 };
 
 class ForInPrepare : public FixedInputValueNodeT<2, ForInPrepare> {
@@ -6267,8 +6286,7 @@ struct VirtualJSGeneratorObjectShape : VirtualJSObjectShape {
   V(function, offsetof(T, function_), vobj::FieldType::kTagged)         \
   V(context, offsetof(T, context_), vobj::FieldType::kTagged)           \
   V(receiver, offsetof(T, receiver_), vobj::FieldType::kTagged)         \
-  V(input_or_debug_pos, offsetof(T, input_or_debug_pos_),               \
-    vobj::FieldType::kTagged)                                           \
+  V(input, offsetof(T, input_), vobj::FieldType::kTagged)               \
   V(resume_mode, offsetof(T, resume_mode_), vobj::FieldType::kTagged)   \
   V(continuation, offsetof(T, continuation_), vobj::FieldType::kTagged) \
   V(parameters_and_registers, offsetof(T, parameters_and_registers_),   \
@@ -6294,8 +6312,7 @@ struct VirtualJSAsyncFunctionObjectShape : VirtualJSObjectShape {
   V(function, offsetof(T, function_), vobj::FieldType::kTagged)         \
   V(context, offsetof(T, context_), vobj::FieldType::kTagged)           \
   V(receiver, offsetof(T, receiver_), vobj::FieldType::kTagged)         \
-  V(input_or_debug_pos, offsetof(T, input_or_debug_pos_),               \
-    vobj::FieldType::kTagged)                                           \
+  V(input, offsetof(T, input_), vobj::FieldType::kTagged)               \
   V(resume_mode, offsetof(T, resume_mode_), vobj::FieldType::kTagged)   \
   V(continuation, offsetof(T, continuation_), vobj::FieldType::kTagged) \
   V(parameters_and_registers, offsetof(T, parameters_and_registers_),   \

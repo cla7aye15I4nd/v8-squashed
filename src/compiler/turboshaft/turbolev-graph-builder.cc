@@ -5391,9 +5391,15 @@ class GraphBuildingNodeProcessor {
                    kNumberOrOddball));
     return maglev::ProcessResult::kContinue;
   }
-  maglev::ProcessResult Process(maglev::TruncateUint32ToInt32* node,
+  maglev::ProcessResult Process(maglev::BitcastUint32ToInt32* node,
                                 const maglev::ProcessingState& state) {
     // This doesn't matter in Turboshaft: both Uint32 and Int32 are Word32.
+    SetMap(node, Map(node->ValueInput()));
+    return maglev::ProcessResult::kContinue;
+  }
+  maglev::ProcessResult Process(maglev::BitcastInt32ToUint32* node,
+                                const maglev::ProcessingState& state) {
+    // This doesn't matter in Turboshaft: both Int32 and Uint32 are Word32.
     SetMap(node, Map(node->ValueInput()));
     return maglev::ProcessResult::kContinue;
   }
@@ -5447,7 +5453,24 @@ class GraphBuildingNodeProcessor {
 
   maglev::ProcessResult Process(maglev::UnsafeInt32ToUint32* node,
                                 const maglev::ProcessingState& state) {
-    SetMap(node, Map(node->ValueInput()));
+    V<Word32> value = Map<Word32>(node->ValueInput());
+#ifdef DEBUG
+    if (v8_flags.debug_code) {
+      __ Assert(__ Int32LessThanOrEqual(0, value));
+    }
+#endif
+    SetMap(node, value);
+    return maglev::ProcessResult::kContinue;
+  }
+  maglev::ProcessResult Process(maglev::UnsafeUint32ToInt32* node,
+                                const maglev::ProcessingState& state) {
+    V<Word32> value = Map<Word32>(node->ValueInput());
+#ifdef DEBUG
+    if (v8_flags.debug_code) {
+      __ Assert(__ Int32LessThanOrEqual(0, value));
+    }
+#endif
+    SetMap(node, value);
     return maglev::ProcessResult::kContinue;
   }
   maglev::ProcessResult Process(maglev::CheckedObjectToIndex* node,
@@ -5869,8 +5892,7 @@ class GraphBuildingNodeProcessor {
           Map(node->parameters_and_registers(i)));
     }
     __ GeneratorStore(Map(node->ContextInput()), Map(node->GeneratorInput()),
-                      parameters_and_registers, node->suspend_id(),
-                      node->bytecode_offset());
+                      parameters_and_registers, node->suspend_id());
     return maglev::ProcessResult::kContinue;
   }
   maglev::ProcessResult Process(maglev::GeneratorRestoreRegister* node,

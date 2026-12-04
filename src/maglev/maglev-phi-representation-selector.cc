@@ -29,7 +29,7 @@ namespace maglev {
 
 namespace {
 
-// Uint32 values in [0, INT32_MAX] truncate to Int32 losslessly.
+// Uint32 values in [0, INT32_MAX] convert to Int32 losslessly.
 bool IsInt32BoundedUint32(const ValueNode* node) {
   return node->is_uint32() &&
          Range(0, INT32_MAX).contains(node->GetStaticRange());
@@ -565,7 +565,7 @@ Opcode GetOpcodeForConversion(ValueRepresentation from, ValueRepresentation to,
       switch (to) {
         case ValueRepresentation::kInt32:
           if (truncating) {
-            return Opcode::kTruncateUint32ToInt32;
+            return Opcode::kBitcastUint32ToInt32;
           }
           return Opcode::kCheckedUint32ToInt32;
         case ValueRepresentation::kFloat64:
@@ -824,9 +824,11 @@ void MaglevPhiRepresentationSelector::UntagConversionInput(
     TRACE_UNTAGGING(TRACE_INPUT_LABEL << ": Bypassing conversion");
     new_input = bypassed_input;
   } else {
-    bool is_truncating = truncating || (repr == ValueRepresentation::kInt32 &&
-                                        IsInt32BoundedUint32(bypassed_input));
-    Opcode conv_opcode = GetOpcodeForConversion(from_repr, repr, is_truncating);
+    Opcode conv_opcode =
+        !truncating && repr == ValueRepresentation::kInt32 &&
+                IsInt32BoundedUint32(bypassed_input)
+            ? Opcode::kUnsafeUint32ToInt32
+            : GetOpcodeForConversion(from_repr, repr, truncating);
     switch (conv_opcode) {
       case Opcode::kChangeInt32ToFloat64: {
         new_input = GetReplacementForPhiInputConversion<ChangeInt32ToFloat64>(
@@ -867,8 +869,13 @@ void MaglevPhiRepresentationSelector::UntagConversionInput(
             bypassed_input, phi, input_index);
         break;
       }
-      case Opcode::kTruncateUint32ToInt32: {
-        new_input = GetReplacementForPhiInputConversion<TruncateUint32ToInt32>(
+      case Opcode::kUnsafeUint32ToInt32: {
+        new_input = GetReplacementForPhiInputConversion<UnsafeUint32ToInt32>(
+            bypassed_input, phi, input_index);
+        break;
+      }
+      case Opcode::kBitcastUint32ToInt32: {
+        new_input = GetReplacementForPhiInputConversion<BitcastUint32ToInt32>(
             bypassed_input, phi, input_index);
         break;
       }
@@ -1531,11 +1538,11 @@ ProcessResult MaglevPhiRepresentationSelector::UpdateNodePhiInputForToBoolean(
   DCHECK_EQ(input_index, 0);
   switch (phi->value_representation()) {
     case ValueRepresentation::kInt32:
-      node->template OverwriteWith<Int32ToBoolean>()->set_flip(flip);
+      node->template OverwriteWith<Int32ToBoolean>(flip);
       return ProcessResult::kContinue;
 
     case ValueRepresentation::kFloat64:
-      node->template OverwriteWith<Float64ToBoolean>()->set_flip(flip);
+      node->template OverwriteWith<Float64ToBoolean>(flip);
       return ProcessResult::kContinue;
 
     case ValueRepresentation::kHoleyFloat64: {
@@ -1545,8 +1552,9 @@ ProcessResult MaglevPhiRepresentationSelector::UpdateNodePhiInputForToBoolean(
       ValueNode* input =
           AddNewNodeNoInputConversion<UnsafeHoleyFloat64ToFloat64>(
               reducer_.current_block(), BasicBlockPosition::Start(), {phi});
-      node->template OverwriteWith<Float64ToBoolean>()->set_flip(flip);
-      node->change_input(0, input);
+      Float64ToBoolean* new_node =
+          node->template OverwriteWith<Float64ToBoolean>(flip);
+      new_node->change_input(0, input);
       return ProcessResult::kContinue;
     }
 

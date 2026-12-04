@@ -414,10 +414,6 @@ DEFINE_EXPERIMENTAL_FEATURE(
     for_of_optimization,
     "Experimental flag for improving ForOf loops on ArrayIterator")
 
-DEFINE_EXPERIMENTAL_FEATURE(
-    enable_queue_microtask,
-    "ship a native queueMicrotask implementation on the global object")
-
 #ifdef V8_INTL_SUPPORT
 DEFINE_BOOL(icu_timezone_data, true, "get information about timezones from ICU")
 DEFINE_STRING(icu_datetime_compat_lang, "*",
@@ -1086,9 +1082,6 @@ DEFINE_BOOL(
 DEFINE_INT(page_promotion_threshold, 70,
            "min percentage of live bytes on a page to enable fast evacuation "
            "in full GCs")
-DEFINE_INT(minor_ms_page_promotion_threshold, 50,
-           "min percentage of live bytes on a page to enable fast evacuation "
-           "in MinorMS")
 DEFINE_INT(minor_ms_page_promotion_max_lab_threshold, 30,
            "max percentage of labs out of a page to still be considered for "
            "page promotion")
@@ -1112,16 +1105,6 @@ DEFINE_BOOL(high_end_android, false,
 DEFINE_UINT(high_end_android_physical_memory_threshold, 8,
             "Enables high-end mode for devices with more than X GB of physical "
             "memory (if X greater than 0).")
-
-#ifdef V8_MINORMS_STRING_SHORTCUTTING
-DEFINE_BOOL(minor_ms_shortcut_strings, false,
-            "short cut strings during marking")
-// String shortcutting currently doesn't work with concurrent marking.
-DEFINE_NEG_IMPLICATION(minor_ms_shortcut_strings, concurrent_minor_ms_marking)
-#else
-DEFINE_BOOL_READONLY(minor_ms_shortcut_strings, false,
-                     "short cut strings during marking")
-#endif
 
 // TODO(jkummerow): This currently adds too much load on the stub cache.
 DEFINE_BOOL_READONLY(internalize_on_the_fly, true,
@@ -1319,6 +1302,8 @@ DEFINE_STRING(sparkplug_filter, "*", "filter for Sparkplug baseline compiler")
 DEFINE_BOOL(sparkplug_needs_short_builtins, false,
             "only enable Sparkplug baseline compiler when "
             "--short-builtin-calls are also enabled")
+DEFINE_BOOL(sparkplug_reg_cache, false,
+            "cache bytecode registers in machine registers in Sparkplug code")
 DEFINE_INT(baseline_batch_compilation_threshold, 4 * KB,
            "the estimated instruction size of a batch to trigger compilation")
 DEFINE_DEVELOPER_FLAG(trace_baseline, "trace baseline compilation")
@@ -2544,6 +2529,8 @@ DEFINE_SIZE_T(
     "max size of the heap (in Mbytes) "
     "both max_semi_space_size and max_old_space_size take precedence. "
     "All three flags cannot be specified at the same time.")
+DEFINE_REQUIREMENT(max_heap_size == 0 || max_semi_space_size == 0 ||
+                   max_old_space_size == 0)
 DEFINE_SIZE_T(initial_heap_size, 0, "initial size of the heap (in Mbytes)")
 DEFINE_SIZE_T(initial_old_space_size, 0,
               "initial size of the old space (in Mbytes)")
@@ -2601,14 +2588,9 @@ DEFINE_DEVELOPER_FLAG(
 
 DEFINE_INT(trace_allocation_stack_interval, -1,
            "print stack trace after <n> free-list allocations")
-DEFINE_INT(trace_duplicate_threshold_kb, 0,
-           "print duplicate objects in the heap if their size is more than "
-           "given threshold")
 DEFINE_DEVELOPER_FLAG(trace_fragmentation, "report fragmentation for old space")
 DEFINE_DEVELOPER_FLAG(trace_fragmentation_verbose,
                       "report fragmentation for old space (detailed)")
-DEFINE_DEVELOPER_FLAG(minor_ms_trace_fragmentation,
-                      "trace fragmentation after marking")
 DEFINE_DEVELOPER_FLAG(trace_evacuation, "report evacuation statistics")
 DEFINE_DEVELOPER_FLAG(trace_mutator_utilization,
                       "print mutator utilization, allocation speed, gc speed")
@@ -2623,7 +2605,6 @@ DEFINE_INT(incremental_marking_hard_trigger, 0,
 DEFINE_BOOL(incremental_marking_unified_schedule, false,
             "Use a single schedule for determining a marking schedule between "
             "JS and C++ objects.")
-DEFINE_DEVELOPER_FLAG(trace_unmapper, "Trace the unmapping")
 DEFINE_BOOL(parallel_scavenge, true, "parallel scavenge")
 DEFINE_BOOL(minor_gc_task, true, "schedule minor GC tasks")
 DEFINE_UINT(minor_gc_task_trigger, 80,
@@ -3349,9 +3330,6 @@ DEFINE_BOOL(native_code_counters, DEBUG_BOOL,
 // feature-flags.h instead of here to follow the regular launch process format.
 DEFINE_BOOL_READONLY(sparkplug_plus, false,
                      "enable dynamic patching on JS baseline code")
-DEFINE_BOOL_READONLY(sparkplug_inline_smi, false,
-                     "inline the Smi fast path of embedded feedback "
-                     "operations into baseline code")
 #endif
 DEFINE_IMPLICATION(sparkplug_plus, short_builtin_calls)
 
@@ -3867,8 +3845,6 @@ DEFINE_NEG_NEG_IMPLICATION(text_is_readable, partial_constant_pool)
 //
 // Minor mark sweep collector flags.
 //
-DEFINE_DEVELOPER_FLAG(trace_minor_ms_parallel_marking,
-                      "trace parallel marking for the young generation")
 DEFINE_BOOL_READONLY(minor_ms, false,
                      "DEPRECATED. perform young generation mark sweep GCs")
 
@@ -3884,21 +3860,6 @@ DEFINE_NEG_NEG_IMPLICATION(concurrent_marking, concurrent_minor_ms_marking)
 DEFINE_BOOL_READONLY(
     black_allocated_pages, V8_ENABLE_BLACK_ALLOCATED_PAGES_BOOL,
     "allocate non-young objects during incremental marking on separate pages")
-
-#ifndef DEBUG
-#define V8_MINOR_MS_CONCURRENT_MARKING_MIN_CAPACITY_DEFAULT 8
-#else
-#define V8_MINOR_MS_CONCURRENT_MARKING_MIN_CAPACITY_DEFAULT 0
-#endif
-
-DEFINE_UINT(minor_ms_min_new_space_capacity_for_concurrent_marking_mb,
-            V8_MINOR_MS_CONCURRENT_MARKING_MIN_CAPACITY_DEFAULT,
-            "min new space capacity in MBs for using young generation "
-            "concurrent marking.")
-
-DEFINE_UINT(minor_ms_concurrent_marking_trigger, 90,
-            "minor ms concurrent marking trigger in percent of the current new "
-            "space capacity")
 
 DEFINE_SIZE_T(minor_ms_min_lab_size_kb, 0,
               "override for the minimum lab size in KB to be used for new "

@@ -125,7 +125,6 @@ class MemoryAllocator;
 class MutablePage;
 class MemoryMeasurement;
 class MemoryReducer;
-class MinorMarkSweepCollector;
 class NativeContext;
 class NopRwxMemoryWriteScope;
 class NormalPage;
@@ -287,13 +286,7 @@ class Heap final {
  public:
   using HeapGrowingMode = ::v8::internal::HeapGrowingMode;
 
-  enum HeapState {
-    NOT_IN_GC,
-    SCAVENGE,
-    MARK_COMPACT,
-    MINOR_MARK_SWEEP,
-    TEAR_DOWN
-  };
+  enum HeapState { NOT_IN_GC, SCAVENGE, MARK_COMPACT, TEAR_DOWN };
 
 #ifdef V8_ENABLE_ALLOCATION_TIMEOUT
   int increment_dispatch_table_allocations() {
@@ -857,10 +850,6 @@ class Heap final {
     return mark_compact_collector_.get();
   }
 
-  MinorMarkSweepCollector* minor_mark_sweep_collector() {
-    return minor_mark_sweep_collector_.get();
-  }
-
   Sweeper* sweeper() { return sweeper_.get(); }
 
   ArrayBufferSweeper* array_buffer_sweeper() const {
@@ -883,6 +872,18 @@ class Heap final {
   inline Address code_range_base();
 
   LocalHeap* main_thread_local_heap() { return main_thread_local_heap_; }
+
+  // Must be called inside a safepoint (or global safepoint for the shared space
+  // isolate). Returns true if the heap may currently contain partially
+  // initialized objects (from deserialization or pending object initialization
+  // scopes on any LocalHeap). Heap walkers that rely on full object invariants
+  // (such as post-GC heap snapshots or ObjectStatsCollector) must not run while
+  // this is true.
+  V8_EXPORT_PRIVATE bool HasPartiallyInitializedObjects();
+
+  // Writes a heap snapshot to disk after GC unless partially initialized
+  // objects exist on the heap.
+  void WriteSnapshotToDiskAfterGC();
 
   Heap* AsHeap() { return this; }
 
@@ -1022,7 +1023,8 @@ class Heap final {
   // until eventually CollectAllAvailableGarbage() is invoked as last resort GC.
   V8_EXPORT_PRIVATE void CollectGarbageWithRetry(
       LocalHeap* local_heap, AllocationSpace space,
-      GarbageCollectionReason gc_reason);
+      GarbageCollectionReason gc_reason,
+      const GCCallbackFlags gc_callback_flags = kNoGCCallbackFlags);
 
   using GetExternallyAllocatedMemoryInBytesCallback =
       v8::Isolate::GetExternallyAllocatedMemoryInBytesCallback;
@@ -1127,7 +1129,8 @@ class Heap final {
   void CompleteSweepingYoung(CompleteSweepingReason reason);
 
   // Ensures that sweeping is finished for that object's page.
-  void EnsureSweepingCompletedForObject(Tagged<HeapObject> object);
+  V8_EXPORT_PRIVATE void EnsureSweepingCompletedForObject(
+      Tagged<HeapObject> object);
 
   HeapGrowingMode CurrentHeapGrowingMode();
 
@@ -1913,9 +1916,6 @@ class Heap final {
   // Performs a major collection in the whole heap.
   void MarkCompact();
 
-  // Performs a minor collection of just the young generation.
-  void MinorMarkSweep();
-
   // Code to be run before and after mark-compact.
   void MarkCompactPrologue();
   void MarkCompactEpilogue();
@@ -2000,9 +2000,6 @@ class Heap final {
   // ===========================================================================
   // GC Tasks. =================================================================
   // ===========================================================================
-
-  V8_EXPORT_PRIVATE void StartMinorMSConcurrentMarkingIfNeeded();
-  bool MinorMSSizeTaskTriggerReached() const;
 
   MinorGCJob* minor_gc_job() { return minor_gc_job_.get(); }
 
@@ -2248,7 +2245,6 @@ class Heap final {
   std::unique_ptr<GCTracer> tracer_;
   std::unique_ptr<Sweeper> sweeper_;
   std::unique_ptr<MarkCompactCollector> mark_compact_collector_;
-  std::unique_ptr<MinorMarkSweepCollector> minor_mark_sweep_collector_;
   std::unique_ptr<ScavengerCollector> scavenger_collector_;
   std::unique_ptr<ArrayBufferSweeper> array_buffer_sweeper_;
 
@@ -2460,8 +2456,6 @@ class Heap final {
   friend class MarkCompactCollector;
   friend class MinorGCJob;
   friend class MinorGCTaskObserver;
-  friend class MinorMarkSweepCollector;
-  friend class MinorMSIncrementalMarkingTaskObserver;
   friend class NewLargeObjectSpace;
   friend class NewSpace;
   friend class NormalPage;
