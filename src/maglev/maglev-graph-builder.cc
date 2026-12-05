@@ -4731,7 +4731,8 @@ MaybeReduceResult MaglevGraphBuilder::TryBuildNamedAccess(
               {receiver, GetConstant(feedback.name()), GetAccumulator()},
               feedback_source);
         case compiler::AccessMode::kHas:
-          return BuildCallBuiltinWithTaggedInputs<Builtin::kHasProperty>(
+          return BuildCallBuiltinWithTaggedInputs<
+              Builtin::kKeyedHasIC_Megamorphic>(
               {receiver, GetConstant(feedback.name())});
         case compiler::AccessMode::kDefine:
         case compiler::AccessMode::kStoreInLiteral:
@@ -8620,51 +8621,31 @@ MaybeReduceResult MaglevGraphBuilder::TryReduceArrayIteratorPrototypeNext(
     MAGLEV_FAIL("iterator is not a JS array iterator object");
   }
 
-  std::optional<MapInference> map_inference;
   ValueNode* iterated_object =
       iterator->get(offsetof(JSArrayIterator, iterated_object_));
+
+  MapInference map_inference(this, iterated_object);
+  auto possible_maps = map_inference.TryGetPossibleMaps();
+  if (!possible_maps) {
+    MAGLEV_FAIL("iterated object is unknown");
+  }
+  DCHECK(!possible_maps->is_empty());
 
   SmallZoneVector<compiler::MapRef, DEFAULT_MAX_POLYMORPHIC_MAP_COUNT>
       double_maps(zone());
   SmallZoneVector<compiler::MapRef, DEFAULT_MAX_POLYMORPHIC_MAP_COUNT>
       tagged_maps(zone());
-  SmallZoneVector<compiler::MapRef, DEFAULT_MAX_POLYMORPHIC_MAP_COUNT> all_maps(
-      zone());
-
-  auto process_map = [&](compiler::MapRef map) -> bool {
+  for (compiler::MapRef map : *possible_maps) {
     if (!map.supports_fast_array_iteration(broker())) {
-      return false;
+      return {};
     }
     if (IsTypedArrayElementsKind(map.elements_kind())) {
-      return false;
+      return {};
     }
     if (IsDoubleElementsKind(map.elements_kind())) {
       double_maps.push_back(map);
     } else {
       tagged_maps.push_back(map);
-    }
-    all_maps.push_back(map);
-    return true;
-  };
-
-  if (iterated_object->Is<InlinedAllocation>()) {
-    VirtualObject* array = iterated_object->Cast<InlinedAllocation>()->object();
-    if (!array->map()) {
-      MAGLEV_FAIL("iterated object has no static map");
-    }
-    if (!process_map(*array->map())) {
-      return {};
-    }
-  } else {
-    map_inference.emplace(this, iterated_object);
-    auto possible_maps = map_inference->TryGetPossibleMaps();
-    if (!possible_maps) {
-      MAGLEV_FAIL("iterated object is unknown");
-    }
-    for (compiler::MapRef map : *possible_maps) {
-      if (!process_map(map)) {
-        return {};
-      }
     }
   }
 
@@ -8699,11 +8680,7 @@ MaybeReduceResult MaglevGraphBuilder::TryReduceArrayIteratorPrototypeNext(
     MAGLEV_FAIL("no elements protector");
   }
 
-  if (map_inference.has_value()) {
-    RETURN_IF_ABORT(map_inference->InsertMapChecks(zone()));
-  } else {
-    RETURN_IF_ABORT(BuildCheckMaps(iterated_object, base::VectorOf(all_maps)));
-  }
+  RETURN_IF_ABORT(map_inference.InsertMapChecks(zone()));
 
   // Load the [[NextIndex]] from the {iterator}.
   // We can assume index and length fit in Uint32.
@@ -8749,11 +8726,12 @@ MaybeReduceResult MaglevGraphBuilder::TryReduceArrayIteratorPrototypeNext(
           if (double_maps.empty() || tagged_maps.empty()) {
             ValueNode* value;
             GET_VALUE_OR_ABORT(
-                value,
-                BuildElementLoadOnJSArrayOrJSObject(
-                    iterated_object, int32_index, base::VectorOf(all_maps),
-                    double_maps.empty() ? *tagged_kind : *double_kind,
-                    KeyedAccessLoadMode::kHandleOOBAndHoles));
+                value, BuildElementLoadOnJSArrayOrJSObject(
+                           iterated_object, int32_index,
+                           base::VectorOf(double_maps.empty() ? tagged_maps
+                                                              : double_maps),
+                           double_maps.empty() ? *tagged_kind : *double_kind,
+                           KeyedAccessLoadMode::kHandleOOBAndHoles));
             subgraph.set(ret_value, value);
           } else {
             RETURN_IF_ABORT(subgraph.WithFallback(
@@ -10903,8 +10881,8 @@ MaybeReduceResult MaglevGraphBuilder::TryReduceReflectHas(
         return BuildBranchIfJSReceiver(builder, target);
       },
       [&]() -> ReduceResult {
-        return BuildCallBuiltinWithTaggedInputs<Builtin::kHasProperty>(
-            {target, key});
+        return BuildCallBuiltinWithTaggedInputs<
+            Builtin::kKeyedHasIC_Megamorphic>({target, key});
       },
       [&]() -> ReduceResult {
         ValueNode* message_id = GetSmiConstant(
@@ -13752,6 +13730,14 @@ ReduceResult MaglevGraphBuilder::VisitTestIn() {
       break;
     }
 
+    case compiler::ProcessedFeedback::kElementAccess:
+      if (processed_feedback.AsElementAccess().transition_groups().empty()) {
+        return SetAccumulator(
+            BuildCallBuiltinWithTaggedInputs<Builtin::kKeyedHasIC_Megamorphic>(
+                {object, name}));
+      }
+      break;
+
     default:
       break;
   }
@@ -16161,7 +16147,7 @@ ReduceResult MaglevGraphBuilder::VisitSuspendGenerator() {
     // The generator register holds the generator itself, which the initial
     // yield stored and which is never reassigned.
     // LINT.IfChange(SkipGeneratorRegisterStore)
-    if (suspend_id != 0 && can_skip_generator_register_ &&
+    if (suspend_id != 0 && can_skip_generator_object_store_ &&
         reg == iterator_.GetRegisterOperand(0)) {
       return GetRootConstant(RootIndex::kOptimizedOut);
     }
@@ -16224,6 +16210,20 @@ ReduceResult MaglevGraphBuilder::VisitSuspendGenerator() {
 // to their initial yield, which stores everything anyway. OSR code is entered
 // from an interpreted frame whose parameters the debugger may have changed
 // without updating the generator object.
+//
+// Generator object register (can_skip_generator_object_store_,
+// can_skip_generator_object_restore_): the register holding the
+// JSGeneratorObject is never reassigned, and resuming does not have to clear
+// its slot: a generator object referencing itself keeps nothing else alive.
+// The slot is live at every suspend, so each suspend in any tier stores it,
+// and the first suspend a generator executes is its initial yield. Later
+// suspends can then skip the store, with the same exceptions as above: plain
+// async functions have no initial yield, and OSR code may be entered after the
+// interpreter cleared the slot on resume. Non-async generators can also skip
+// reloading the register on resume; async functions and async generators
+// reload from the slot without clearing it so the incoming generator register
+// is not kept live across their builtin calls (which causes an entry spill and
+// reload).
 void MaglevGraphBuilder::AnalyzeResumableFunction() {
   compiler::SharedFunctionInfoRef shared =
       compilation_unit_->shared_function_info();
@@ -16235,11 +16235,18 @@ void MaglevGraphBuilder::AnalyzeResumableFunction() {
       IsGeneratorFunction(shared.kind()) && !is_inline() &&
       !compilation_unit_->is_osr() && !scope_info.SloppyEvalCanExtendVars() &&
       !scope_info.HasContextExtensionSlot();
-  can_skip_generator_register_ = can_skip_unassigned_param_stores_ &&
-                                 !IsAsyncGeneratorFunction(shared.kind());
+  can_skip_generator_object_store_ = IsGeneratorFunction(shared.kind()) &&
+                                     !is_inline() &&
+                                     !compilation_unit_->is_osr();
+  can_skip_generator_object_restore_ = can_skip_generator_object_store_ &&
+                                       !IsAsyncGeneratorFunction(shared.kind());
 }
 
 ReduceResult MaglevGraphBuilder::VisitResumeGenerator() {
+  // OSR code is entered after the generator state switch, and inlined
+  // generators only run up to their first suspend.
+  DCHECK(!compilation_unit_->is_osr());
+  DCHECK(!is_inline());
   // ResumeGenerator <generator> <first output register> <register count>
   ValueNode* generator = LoadRegister(0);
   if (resumable_context_may_change_) {
@@ -16272,17 +16279,25 @@ ReduceResult MaglevGraphBuilder::VisitResumeGenerator() {
   const compiler::BytecodeLivenessState* liveness =
       GetOutLivenessFor(next_offset());
   RootConstant* stale = GetRootConstant(RootIndex::kStaleRegister);
-  // The generator register already holds the generator object.
   const interpreter::Register generator_register =
       iterator_.GetRegisterOperand(0);
   for (int i = 0; i < registers.register_count(); ++i) {
     interpreter::Register reg = registers[i];
-    // Mirrors the store skipped in VisitSuspendGenerator. Async functions and
-    // async generators still restore it because keeping the incoming generator
-    // register live across their builtin calls causes an entry spill and
-    // reload.
     // LINT.IfChange(SkipGeneratorRegisterRestore)
-    if (reg == generator_register && can_skip_generator_register_) {
+    if (reg == generator_register) {
+      // The generator register already holds the generator object.
+      if (can_skip_generator_object_restore_) continue;
+      // Restore the generator object register without clearing its slot.
+      // Async functions and async generators still reload from the slot
+      // because keeping the incoming generator register live across their
+      // builtin calls causes an entry spill and reload.
+      if (liveness->RegisterIsLive(reg.index())) {
+        int array_index = parameter_count_without_receiver() + i;
+        ValueNode* value;
+        GET_VALUE_OR_ABORT(value,
+                           BuildLoadFixedArrayElement(array, array_index));
+        StoreRegister(reg, value);
+      }
       continue;
     }
     // LINT.ThenChange(:SkipGeneratorRegisterStore)
