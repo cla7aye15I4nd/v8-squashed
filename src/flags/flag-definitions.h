@@ -2196,8 +2196,9 @@ DEFINE_EXPERIMENTAL_FEATURE(
 DEFINE_IMPLICATION(wasm_js_interop, wasm_custom_descriptors)
 DEFINE_BOOL(wasm_custom_descriptors_permitted, true,
             "Emergency off-switch for Custom Descriptors Origin Trial")
-DEFINE_EXPERIMENTAL_FEATURE(wasm_merged_descriptors,
-                            "merge Custom Descriptor into v8::internal::Map")
+DEFINE_BOOL(wasm_merged_descriptors, false,
+            "merge Custom Descriptor into v8::internal::Map")
+DEFINE_WEAK_IMPLICATION(future, wasm_merged_descriptors)
 
 DEFINE_DEBUG_BOOL(
     wasm_opt, true,
@@ -2960,9 +2961,12 @@ DEFINE_BOOL(enable_apx_f_cmovcc, false,
             "enable use of APX cmovcc for x64 conditional move patterns")
 DEFINE_BOOL(enable_apx_f_ccmp, false,
             "enable use of APX ccmp/ctest for x64 conditional compare patterns")
+DEFINE_BOOL(enable_apx_f_egpr, false,
+            "enable use of APX extended general-purpose registers (r16-r31)")
 DEFINE_IMPLICATION(enable_apx_f_setzucc, enable_apx_f)
 DEFINE_IMPLICATION(enable_apx_f_cmovcc, enable_apx_f)
 DEFINE_IMPLICATION(enable_apx_f_ccmp, enable_apx_f)
+DEFINE_IMPLICATION(enable_apx_f_egpr, enable_apx_f)
 #endif
 #ifdef V8_ENABLE_AVX10_1
 DEFINE_BOOL(enable_avx10_1, false,

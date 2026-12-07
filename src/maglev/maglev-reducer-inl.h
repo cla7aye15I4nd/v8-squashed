@@ -454,9 +454,9 @@ NodeT* MaglevReducer<BaseT>::AttachExtraInfoAndAddToGraph(NodeT* node) {
   AttachDeoptCheckpoint(node);
   AttachEagerDeoptInfo(node);
   AttachLazyDeoptInfo(node);
+  MarkPossibleSideEffect(node);
   AttachExceptionHandlerInfo(node);
   AddInitializedNodeToGraph(node);
-  MarkPossibleSideEffect(node);
   // MarkPossibleSideEffects coming from the base class.
   if constexpr (ReducerBaseWithEffectTracking<NodeT, BaseT>) {
     base_->template MarkPossibleSideEffect<NodeT>(node);
@@ -3898,8 +3898,9 @@ MaybeReduceResult MaglevReducer<BaseT>::TryFoldInt32BinaryOperation(
           GET_VALUE_OR_ABORT(quot, AddNewNode<Int32Subtract>({quot, left}));
         }
         ValueNode* sign_bit;
-        GET_VALUE_OR_ABORT(sign_bit, AddNewNode<Int32ShiftRightLogical>(
-                                         {left, GetInt32Constant(31)}));
+        GET_VALUE_OR_ABORT(
+            sign_bit, AddNewNode<Int32ShiftRightLogical>(
+                          {cst_right > 0 ? left : quot, GetInt32Constant(31)}));
         ValueNode* shifted_quot;
         GET_VALUE_OR_ABORT(
             shifted_quot,
@@ -5574,6 +5575,33 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceNumberIsInteger(
             },
             [&]() -> ReduceResult { return GetBooleanConstant(false); });
       });
+}
+
+template <typename BaseT>
+MaybeReduceResult MaglevReducer<BaseT>::TryReduceNumberIsSafeInteger(
+    ValueNode* context, compiler::JSFunctionRef target, CallArguments& args) {
+  if (args.count() == 0) {
+    return GetBooleanConstant(false);
+  }
+
+  ValueNode* arg = args[0];
+  if (arg->is_int32() || arg->is_uint32()) {
+    return GetBooleanConstant(true);
+  }
+  if (arg->is_tagged()) {
+    NodeType arg_type = NodeType::kUnknown;
+    if (CheckType(arg, NodeType::kSmi, &arg_type)) {
+      return GetBooleanConstant(true);
+    }
+    if (!NodeTypeCanBe(arg_type, NodeType::kNumber)) {
+      return GetBooleanConstant(false);
+    }
+    if (known_node_aspects().TryGetAlternativeFor(arg,
+                                                  UseRepresentation::kInt32)) {
+      return GetBooleanConstant(true);
+    }
+  }
+  return {};
 }
 
 template <typename BaseT>

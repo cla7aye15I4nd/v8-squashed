@@ -679,16 +679,16 @@ class StandardRunnerTest(TestRunnerTest):
       )
     return result, records
 
-  def _check_first_attempt_reported(self, result, records):
+  def _check_first_attempt_reported(self, result, records, variant='default'):
     """Checks that only the first of three attempts was reported."""
-    result.stdout_includes('sweet/strawberries default: FAIL\n')
+    result.stdout_includes(f'sweet/strawberries {variant}: FAIL\n')
     result.stdout_includes('=== sweet/strawberries ===')
     result.stdout_includes('1 tests failed')
     result.stdout_includes('1 tests ran')
     self.assertEqual(
         [('sweet/strawberries', 1, 'FAIL')],
         [(r['name'], r['run'], r['result']) for r in result.json['results']])
-    self.assertEqual([('sweet/strawberries//default', False)],
+    self.assertEqual([(f'sweet/strawberries//{variant}', False)],
                      [(r['testId'], r['expected']) for r in records])
 
   def testAbortDuringRerun(self):
@@ -709,6 +709,36 @@ class StandardRunnerTest(TestRunnerTest):
       result, records = self._run_failing_test_with_reruns()
     self._check_first_attempt_reported(result, records)
     result.has_returncode(1)
+
+  def testNoTestsCountedAfterStop(self):
+    """Test that tests produced after the run stopped are not counted. Here
+    the result reported after the stop makes the variant processor produce
+    the second variant of the test, which doesn't run anymore.
+    """
+    with stop_during_rerun(stop_pipeline):
+      result, records = self._run_failing_test_with_reruns(
+          '--variants=default,stress')
+    self._check_first_attempt_reported(result, records, variant='stress')
+    result.stdout_includes('7 base tests produced 1 (14%) non-filtered tests')
+    result.has_returncode(1)
+
+  def testStopWhileSendingFirstTest(self):
+    """Test that a test is not counted if the run stops while the test is
+    sent, e.g. on reaching the total timeout. Here this is the first test,
+    hence no test ran.
+    """
+    with patch('testrunner.testproc.timeout.TimeoutProc.create',
+               lambda x: FakeTimeoutProc(0)):
+      result = self.run_tests(
+          '--progress=verbose',
+          '--variants=default',
+          'sweet/bananas',
+          infra_staging=False,
+      )
+    result.stdout_excludes('sweet/bananas')
+    result.stdout_includes('7 base tests produced 0 (0%) non-filtered tests')
+    result.stdout_includes('>>> 0 tests ran')
+    result.has_returncode(2)
 
   def testNoTooManyFailuresAfterStop(self):
     """Test that results reported after the run stopped don't claim to stop
@@ -811,9 +841,10 @@ class NumFuzzerTest(TestRunnerTest):
     ]
     self.assertEqual(len(fuzz_flags), len(fuzzer.FUZZERS))
     for fuzz_flag in fuzz_flags:
-      # The fake timeout observer above will stop after proessing the 10th
-      # test. This still executes an 11th. Each test causes a test- and a
-      # result event internally. We test both paths here.
+      # The fake timeout observer above will stop after processing the 10th
+      # test. Each test causes a test- and a result event internally. We test
+      # both paths here: stopping on the result of the 10th test and on the
+      # attempt to send the 11th test, which doesn't run in both cases.
       for event_count in (19, 20):
         with self.subTest(f'fuzz_flag={fuzz_flag} event_count={event_count}'):
           with patch(
@@ -831,7 +862,7 @@ class NumFuzzerTest(TestRunnerTest):
             )
             result.has_returncode(0)
             result.stdout_includes('>>> Statusfile variables:')
-            result.stdout_includes('11 tests ran')
+            result.stdout_includes('>>> 10 tests ran')
 
   def _run_failing_test_with_reruns(self):
     """Runs a test, which fails with the default flags of the fuzzer, with two
@@ -859,6 +890,9 @@ class NumFuzzerTest(TestRunnerTest):
     result.stdout_includes('sweet/apples default: FAIL\n')
     result.stdout_includes('=== sweet/apples ===')
     result.stdout_includes('1 tests failed')
+    # The test the fuzzer produces for the result reported after the abort
+    # doesn't run and is not counted.
+    result.stdout_includes('>>> 1 tests ran')
     # The fuzzer lets failures take precedence over the exit code for SIGTERM.
     result.has_returncode(1)
 
@@ -874,6 +908,8 @@ class NumFuzzerTest(TestRunnerTest):
       result = self._run_failing_test_with_reruns()
     result.stdout_excludes('sweet/apples')
     result.stdout_includes('All tests succeeded')
+    # The test has no result and is not counted.
+    result.stdout_includes('>>> 0 tests ran')
     result.has_returncode(0)
 
   def _run_test_with_random_skip(self, prob):
@@ -904,7 +940,7 @@ class NumFuzzerTest(TestRunnerTest):
     result.has_returncode(0)
     result.stdout_includes('sweet/apples default: PASS')
     result.stdout_includes('sweet/bananas default: PASS')
-    result.stdout_includes('7 tests ran')
+    result.stdout_includes('>>> 5 tests ran')
 
   def testRandomSkip_Excludes(self):
     """Ensure that a test case marked as FUZZ_RARE (here apples) is always
@@ -914,7 +950,7 @@ class NumFuzzerTest(TestRunnerTest):
     result.has_returncode(0)
     result.stdout_excludes('sweet/apples')
     result.stdout_includes('sweet/bananas default: PASS')
-    result.stdout_includes('6 tests ran')
+    result.stdout_includes('>>> 5 tests ran')
 
 class OtherTest(TestRunnerTest):
   def testStatusFilePresubmit(self):

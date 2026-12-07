@@ -848,7 +848,7 @@ inline void MaglevAssembler::SubInt32(Register dst, Register src1,
 inline void MaglevAssembler::LoadBitsFromWord32(Register dst, Register src,
                                                 int width, int shift) {
   if (dst != src) {
-    mv(dst, src);
+    Move(dst, src);
   }
   if (shift != 0) {
     Srl32(dst, dst, Operand(shift));
@@ -1023,7 +1023,7 @@ inline void MaglevAssembler::LoadUnalignedFloat32AndReverseByteOrder(
   Register address = temps.AcquireScratch();
   Register scratch = temps.AcquireScratch();
   Add64(address, base, index);
-  LoadWord(scratch, MemOperand(address));
+  Lw(scratch, MemOperand(address));
   ByteSwap(scratch, scratch, 4, address);
   fmv_w_x(dst, scratch);
   fcvt_d_s(dst, dst);
