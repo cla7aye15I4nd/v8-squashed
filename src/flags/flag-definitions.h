@@ -2333,6 +2333,11 @@ DEFINE_DEBUG_BOOL(trace_wasm_instances, false,
 // Flags for WASM SIMD256 revectorize
 #ifdef V8_ENABLE_WASM_SIMD256_REVEC
 DEFINE_DEVELOPER_FLAG(trace_wasm_revectorize, "trace wasm revectorize")
+#else
+// If the revectorization build flag is enabled, we define the flag in
+// feature-flags.h instead of here to follow the regular launch process format.
+DEFINE_BOOL_READONLY(wasm_revectorize, false,
+                     "enable 128 to 256 bit SIMD re-vectorization for Wasm")
 #endif  // V8_ENABLE_WASM_SIMD256_REVEC
 
 #if V8_TARGET_ARCH_ARM64 || V8_TARGET_ARCH_X64 || V8_TARGET_ARCH_RISCV64 || \
@@ -3833,12 +3838,6 @@ DEFINE_STRING(turbo_log_builtins_count_input, nullptr,
 DEFINE_BOOL(text_is_readable, true,
             "Whether the .text section of binary can be read")
 DEFINE_NEG_NEG_IMPLICATION(text_is_readable, partial_constant_pool)
-
-//
-// Minor mark sweep collector flags.
-//
-DEFINE_BOOL_READONLY(minor_ms, false,
-                     "DEPRECATED. perform young generation mark sweep GCs")
 
 #ifdef V8_ENABLE_BLACK_ALLOCATED_PAGES
 #define V8_ENABLE_BLACK_ALLOCATED_PAGES_BOOL true

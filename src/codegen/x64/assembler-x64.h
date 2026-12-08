@@ -2134,6 +2134,11 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
   void vperm2f128(YMMRegister dst, YMMRegister src1, YMMRegister src2,
                   uint8_t lane);
   void vextractf128(XMMRegister dst, YMMRegister src, uint8_t lane);
+  void vzeroupper();
+
+#ifdef DEBUG
+  bool emitted_ymm_instruction() const { return emitted_ymm_instruction_; }
+#endif
 
   template <typename Reg1, typename Reg2, typename Op>
   void fma_instr(uint8_t op, Reg1 dst, Reg2 src1, Op src2, VectorLength l,
@@ -4423,6 +4428,10 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
 
 #if defined(V8_OS_WIN_X64)
   std::unique_ptr<win64_unwindinfo::XdataEncoder> xdata_encoder_;
+#endif
+
+#ifdef DEBUG
+  bool emitted_ymm_instruction_ = false;
 #endif
 };
 

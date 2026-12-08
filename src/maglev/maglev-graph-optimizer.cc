@@ -2681,6 +2681,11 @@ ProcessResult MaglevGraphOptimizer::VisitTruncateFloat64ToInt32(
   if (ValueNode* int32_input = reducer_.TryGetInt32(node->input_node(0))) {
     return ReplaceWith(int32_input);
   }
+  if (auto cst = reducer_.TryGetFloat64Constant(node->input_node(0),
+                                                NodeType::kNumberOrOddball)) {
+    return ReplaceWith(
+        reducer_.GetInt32Constant(DoubleToInt32(cst.value().get_scalar())));
+  }
   return ProcessResult::kContinue;
 }
 
@@ -3520,11 +3525,8 @@ ProcessResult MaglevGraphOptimizer::VisitFloat64Negate(
 
 ProcessResult MaglevGraphOptimizer::VisitFloat64RoundToFloat32(
     Float64RoundToFloat32* node, const ProcessingState& state) {
-  if (auto cst = reducer_.TryGetFloat64Constant(node->ValueInput().node(),
-                                                NodeType::kNumberOrOddball)) {
-    float value = static_cast<float>(cst.value().get_scalar());
-    return ReplaceWith(reducer_.GetFloat64Constant(static_cast<double>(value)));
-  }
+  REPLACE_AND_RETURN_IF_DONE(
+      reducer_.TryFoldFloat64RoundToFloat32(node->ValueInput().node()));
   return ProcessResult::kContinue;
 }
 
@@ -4069,6 +4071,20 @@ ProcessResult MaglevGraphOptimizer::VisitBranchIfToBooleanTrue(
     node->SwapTargets();
     return ProcessResult::kRevisit;
   }
+  if (TryFoldToBooleanForNodeType(
+          node_type, [&](bool cst) { FoldBranch(state.block(), node, cst); },
+          [&](RootIndex root) {
+            node->change_input(0, value);
+            node->OverwriteWith<BranchIfRootConstant>()->set_root_index(root);
+            node->SwapTargets();
+          },
+          [&]() {
+            node->change_input(0, value);
+            node->OverwriteWith<BranchIfUndefinedOrNull>();
+            node->SwapTargets();
+          })) {
+    return ProcessResult::kRevisit;
+  }
   if (NodeTypeIs(node_type, NodeType::kJSReceiver)) {
     MaybeReduceResult is_undetectable = reducer_.TryFoldTestUndetectable(value);
     if (is_undetectable.IsDoneWithAbort()) {
@@ -4084,10 +4100,6 @@ ProcessResult MaglevGraphOptimizer::VisitBranchIfToBooleanTrue(
     node->OverwriteWith<BranchIfUndetectable>()->set_check_type(
         CheckType::kOmitHeapObjectCheck);
     node->SwapTargets();
-    return ProcessResult::kRevisit;
-  }
-  if (NodeTypeIsNullOrUndefined(node_type)) {
-    FoldBranch(state.block(), node, false);
     return ProcessResult::kRevisit;
   }
   return ProcessResult::kContinue;

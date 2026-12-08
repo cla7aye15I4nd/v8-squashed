@@ -2955,12 +2955,21 @@ ReduceResult MaglevGraphBuilder::StoreAndCacheContextSlot(
       result.type == KnownNodeAspects::ContextStoreResult::kSetNewValue;
 
   // Update loop effect state.
-  KnownNodeAspects::LoadedContextSlotsKey key{context, offset};
+  KnownNodeAspects::LoadedContextSlotsKey key =
+      KnownNodeAspects::CanonicalizeContextSlotKey(context, offset);
   if (is_loop_effect_tracking()) {
     for (auto slot : aliased_slots) {
       loop_effects_->context_slot_written.insert(slot);
+    }
+    // Record aliasing even if no cached slot was cleared here (e.g. inside an
+    // inner loop whose KNA started empty), so enclosing loops do not treat
+    // pre-loop loads from an aliasing context as loop-invariant.
+    if (known_node_aspects().may_have_aliasing_contexts() ==
+        KnownNodeAspects::ContextSlotLoadsAlias::kAlways) {
       loop_effects_->may_have_aliasing_contexts = true;
     }
+    DCHECK_IMPLIES(!aliased_slots.empty(),
+                   loop_effects_->may_have_aliasing_contexts);
     loop_effects_->context_slot_written.insert(key);
   }
 
@@ -7162,6 +7171,8 @@ ReduceResult MaglevGraphBuilder::VisitDefineKeyedOwnProperty() {
   // DefineKeyedOwnProperty <object> <key> <flags> <slot>
   ValueNode* object = LoadRegister(0);
   ValueNode* key = LoadRegister(1);
+  int raw_flags = GetFlag8Operand(2);
+  DefineKeyedOwnPropertyFlags flags(raw_flags);
   FeedbackSlot slot = GetSlotOperand(3);
   compiler::FeedbackSource feedback_source{feedback(), slot};
 
@@ -7169,13 +7180,22 @@ ReduceResult MaglevGraphBuilder::VisitDefineKeyedOwnProperty() {
       broker()->GetFeedbackForPropertyAccess(
           feedback_source, compiler::AccessMode::kDefine, std::nullopt);
 
-  auto build_generic_access = [this, object, key, &feedback_source]() {
+  auto build_generic_access = [this, object, key, raw_flags,
+                               &feedback_source]() {
     ValueNode* context = GetContext();
     ValueNode* value = GetAccumulator();
-    ValueNode* flags = GetSmiConstant(GetFlag8Operand(2));
+    ValueNode* flags_node = GetSmiConstant(raw_flags);
     return AddNewNode<DefineKeyedOwnGeneric>(
-        {context, object, key, value, flags}, feedback_source);
+        {context, object, key, value, flags_node}, feedback_source);
   };
+
+  if (flags & DefineKeyedOwnPropertyFlag::kSetFunctionName) {
+    if (processed_feedback.IsInsufficient()) {
+      return reducer_.EmitUnconditionalDeopt(
+          DeoptimizeReason::kInsufficientTypeFeedbackForGenericKeyedAccess);
+    }
+    return build_generic_access();
+  }
 
   return BuildSetKeyedProperty(object, key, compiler::AccessMode::kDefine,
                                feedback_source, processed_feedback,
@@ -7455,17 +7475,17 @@ bool MaglevGraphBuilder::HasValidInitialMap(
 
 MaybeReduceResult
 MaglevGraphBuilder::TryBuildFindNonDefaultConstructorOrConstruct(
-    ValueNode* this_function, ValueNode* new_target,
+    ValueNode* super_constructor, ValueNode* new_target,
     std::pair<interpreter::Register, interpreter::Register> result) {
   // See also:
   // JSNativeContextSpecialization::ReduceJSFindNonDefaultConstructorOrConstruct
 
   compiler::OptionalHeapObjectRef maybe_constant =
-      TryGetConstant<HeapObject>(this_function);
+      TryGetConstant<HeapObject>(super_constructor);
   if (!maybe_constant) return {};
 
-  compiler::MapRef function_map = maybe_constant->map(broker());
-  compiler::HeapObjectRef current = function_map.prototype(broker());
+  compiler::MapRef super_constructor_map = maybe_constant->map(broker());
+  compiler::HeapObjectRef current = maybe_constant.value();
 
   // TODO(v8:13091): Don't produce incomplete stack traces when debug is active.
   // We already deopt when a breakpoint is set. But it would be even nicer to
@@ -7542,8 +7562,11 @@ MaglevGraphBuilder::TryBuildFindNonDefaultConstructorOrConstruct(
         StoreRegister(result.second, GetConstant(current));
       }
 
-      broker()->dependencies()->DependOnStablePrototypeChain(
-          function_map, WhereToStart::kStartAtReceiver, current_function);
+      if (!maybe_constant->equals(current_function)) {
+        broker()->dependencies()->DependOnStablePrototypeChain(
+            super_constructor_map, WhereToStart::kStartAtReceiver,
+            current_function);
+      }
       return ReduceResult::Done();
     }
 
@@ -7553,19 +7576,19 @@ MaglevGraphBuilder::TryBuildFindNonDefaultConstructorOrConstruct(
 }
 
 ReduceResult MaglevGraphBuilder::VisitFindNonDefaultConstructorOrConstruct() {
-  ValueNode* this_function = LoadRegister(0);
+  ValueNode* super_constructor = LoadRegister(0);
   ValueNode* new_target = LoadRegister(1);
 
   auto register_pair = iterator_.GetRegisterPairOperand(2);
 
   RETURN_IF_DONE(TryBuildFindNonDefaultConstructorOrConstruct(
-      this_function, new_target, register_pair));
+      super_constructor, new_target, register_pair));
 
   CallBuiltin* result;
   GET_VALUE_OR_ABORT(result,
                      BuildCallBuiltinWithTaggedInputs<
                          Builtin::kFindNonDefaultConstructorOrConstruct>(
-                         {this_function, new_target}));
+                         {super_constructor, new_target}));
   StoreRegisterPair(register_pair, result);
   return ReduceResult::Done();
 }
@@ -15595,6 +15618,19 @@ MaglevGraphBuilder::BranchResult MaglevGraphBuilder::BuildBranchIfToBooleanTrue(
   if (CheckType(node, NodeType::kBoolean, &old_type)) {
     return builder.template Build<BranchIfRootConstant>({node},
                                                         RootIndex::kTrueValue);
+  }
+  BranchResult result = BranchResult::kDefault;
+  if (TryFoldToBooleanForNodeType(
+          old_type, [&](bool value) { result = builder.FromBool(value); },
+          [&](RootIndex root) {
+            builder.SwapTargets();
+            result = builder.template Build<BranchIfRootConstant>({node}, root);
+          },
+          [&]() {
+            builder.SwapTargets();
+            result = builder.template Build<BranchIfUndefinedOrNull>({node});
+          })) {
+    return result;
   }
   if (CheckType(node, NodeType::kSmi)) {
     builder.SwapTargets();

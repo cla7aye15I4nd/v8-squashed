@@ -1487,39 +1487,51 @@ TF_BUILTIN(NewHeapNumber, CodeStubAssembler) {
 
 TF_BUILTIN(AllocateInYoungGeneration, CodeStubAssembler) {
   auto requested_size = UncheckedParameter<IntPtrT>(Descriptor::kRequestedSize);
-  CSA_CHECK(this, IsValidPositiveSmi(requested_size));
+  CSA_DCHECK(this, WordIsAligned(requested_size, kTaggedSize));
+  CSA_CHECK(this,
+            UintPtrLessThanOrEqual(requested_size, IntPtrConstant(kMaxInt)));
 
   TNode<Smi> allocation_flags = SmiConstant(Smi::FromInt(kTaggedAligned));
   TailCallRuntime(Runtime::kAllocateInYoungGeneration, NoContextConstant(),
-                  SmiFromIntPtr(requested_size), allocation_flags);
+                  SmiFromIntPtr(WordShr(requested_size, kTaggedSizeLog2)),
+                  allocation_flags);
 }
 
 TF_BUILTIN(AllocateInOldGeneration, CodeStubAssembler) {
   auto requested_size = UncheckedParameter<IntPtrT>(Descriptor::kRequestedSize);
-  CSA_CHECK(this, IsValidPositiveSmi(requested_size));
+  CSA_DCHECK(this, WordIsAligned(requested_size, kTaggedSize));
+  CSA_CHECK(this,
+            UintPtrLessThanOrEqual(requested_size, IntPtrConstant(kMaxInt)));
 
   TNode<Smi> runtime_flags = SmiConstant(Smi::FromInt(kTaggedAligned));
   TailCallRuntime(Runtime::kAllocateInOldGeneration, NoContextConstant(),
-                  SmiFromIntPtr(requested_size), runtime_flags);
+                  SmiFromIntPtr(WordShr(requested_size, kTaggedSizeLog2)),
+                  runtime_flags);
 }
 
 #if V8_ENABLE_WEBASSEMBLY
 TF_BUILTIN(WasmAllocateInYoungGeneration, CodeStubAssembler) {
   auto requested_size = UncheckedParameter<IntPtrT>(Descriptor::kRequestedSize);
-  CSA_CHECK(this, IsValidPositiveSmi(requested_size));
+  CSA_DCHECK(this, WordIsAligned(requested_size, kTaggedSize));
+  CSA_CHECK(this,
+            UintPtrLessThanOrEqual(requested_size, IntPtrConstant(kMaxInt)));
 
   TNode<Smi> allocation_flags = SmiConstant(Smi::FromInt(kTaggedAligned));
   TailCallRuntime(Runtime::kAllocateInYoungGeneration, NoContextConstant(),
-                  SmiFromIntPtr(requested_size), allocation_flags);
+                  SmiFromIntPtr(WordShr(requested_size, kTaggedSizeLog2)),
+                  allocation_flags);
 }
 
 TF_BUILTIN(WasmAllocateInOldGeneration, CodeStubAssembler) {
   auto requested_size = UncheckedParameter<IntPtrT>(Descriptor::kRequestedSize);
-  CSA_CHECK(this, IsValidPositiveSmi(requested_size));
+  CSA_DCHECK(this, WordIsAligned(requested_size, kTaggedSize));
+  CSA_CHECK(this,
+            UintPtrLessThanOrEqual(requested_size, IntPtrConstant(kMaxInt)));
 
   TNode<Smi> runtime_flags = SmiConstant(Smi::FromInt(kTaggedAligned));
   TailCallRuntime(Runtime::kAllocateInOldGeneration, NoContextConstant(),
-                  SmiFromIntPtr(requested_size), runtime_flags);
+                  SmiFromIntPtr(WordShr(requested_size, kTaggedSizeLog2)),
+                  runtime_flags);
 }
 
 TF_BUILTIN(WasmAllocateInSharedHeap, CodeStubAssembler) {
@@ -1783,7 +1795,7 @@ TF_BUILTIN(CreateDataProperty, CodeStubAssembler) {
 }
 
 TF_BUILTIN(FindNonDefaultConstructorOrConstruct, CodeStubAssembler) {
-  auto this_function = Parameter<JSFunction>(Descriptor::kThisFunction);
+  auto super_constructor = Parameter<Object>(Descriptor::kSuperConstructor);
   auto new_target = Parameter<JSReceiver>(Descriptor::kNewTarget);
   auto context = Parameter<Context>(Descriptor::kContext);
 
@@ -1791,7 +1803,7 @@ TF_BUILTIN(FindNonDefaultConstructorOrConstruct, CodeStubAssembler) {
   Label found_default_base_ctor(this, &constructor),
       found_something_else(this, &constructor);
 
-  FindNonDefaultConstructor(this_function, constructor,
+  FindNonDefaultConstructor(super_constructor, constructor,
                             &found_default_base_ctor, &found_something_else);
 
   BIND(&found_default_base_ctor);

@@ -3055,9 +3055,12 @@ RO_OP_T_LIST(RO_VISITOR)
 #undef RO_VIISTOR
 #undef RO_OP_T_LIST
 
-#define RR_VISITOR(Name, opcode)                        \
-  void InstructionSelector::Visit##Name(OpIndex node) { \
-    VisitRR(this, node, opcode);                        \
+#define RR_VISITOR(Name, opcode)                                       \
+  void InstructionSelector::Visit##Name(OpIndex node) {                \
+    if constexpr (ArchOpcodeField::decode(opcode) == kX64F16x8Round) { \
+      if (!UseAvx10_1()) sequence()->MarkUsesSimd256Registers();       \
+    }                                                                  \
+    VisitRR(this, node, opcode);                                       \
   }
 RR_OP_T_LIST(RR_VISITOR)
 #undef RR_VISITOR
@@ -3219,15 +3222,16 @@ void InstructionSelector::VisitFloat64Ieee754Unop(OpIndex node,
 
 void InstructionSelector::EmitMoveParamToFPR(OpIndex node, int index) {}
 
-void InstructionSelector::EmitDecompressTaggedParam(
-    OpIndex node, InstructionOperand temp_op) {
+void InstructionSelector::EmitDecompressTaggedValue(OpIndex node,
+                                                    InstructionOperand src_op) {
   X64OperandGenerator g(this);
   InstructionOperand result_op = g.DefineAsRegister(node);
+  MachineRepresentation rep =
+      sequence()->GetRepresentation(GetVirtualRegister(node));
+  DCHECK(IsAnyTagged(rep) || IsAnyCompressed(rep));
   InstructionCode opcode =
-      Cast<ParameterOp>(node).rep == RegisterRepresentation::Compressed()
-          ? kX64Movl
-          : kX64MovqDecompressTagged;
-  Emit(opcode, 1, &result_op, 1, &temp_op);
+      IsAnyCompressed(rep) ? kX64Movl : kX64MovqDecompressTagged;
+  Emit(opcode, 1, &result_op, 1, &src_op);
 }
 
 void InstructionSelector::EmitMoveFPRToParam(InstructionOperand* op,
@@ -3328,20 +3332,7 @@ void InstructionSelector::EmitPrepareResults(
     OpIndex node) {
   X64OperandGenerator g(this);
   for (PushParameter output : *results) {
-#if V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
-    if (!output.location.IsCallerFrameSlot()) {
-      if (!output.op.IsInvalid()) {
-        DCHECK(output.node.valid());
-        InstructionOperand result_op = g.DefineAsRegister(output.node);
-        InstructionCode opcode =
-            output.needs_decompression ? kX64MovqDecompressTagged : kX64Movl;
-        Emit(opcode, 1, &result_op, 1, &output.op);
-      }
-      continue;
-    }
-#else
     if (!output.location.IsCallerFrameSlot()) continue;
-#endif  // V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
     // Skip any alignment holes in nodes.
     if (output.node.valid()) {
       DCHECK(!call_descriptor->IsCFunctionCall());
@@ -3362,10 +3353,7 @@ void InstructionSelector::EmitPrepareResults(
         InstructionOperand temp = g.TempRegister();
         MarkAsRepresentation(MachineRepresentation::kTagged, temp);
         Emit(kX64Peek, 1, &temp, 1, &slot);
-        InstructionOperand result = g.DefineAsRegister(output.node);
-        InstructionCode opcode =
-            output.needs_decompression ? kX64MovqDecompressTagged : kX64Movl;
-        Emit(opcode, 1, &result, 1, &temp);
+        EmitDecompressTaggedValue(output.node, temp);
         continue;
       }
 #endif  // V8_ENABLE_WEBASSEMBLY && V8_ENABLE_SANDBOX
@@ -5208,21 +5196,31 @@ SIMD_NARROW_SHIFT_LANE_SIZE_VECTOR_LENGTH_OPCODES(
     X64OperandGenerator g(this);                                              \
     const Operation& op = Get(node);                                          \
     DCHECK_EQ(op.input_count, 1);                                             \
+    if constexpr (kX64##Opcode == kX64I16x8SConvertF16x8 ||                   \
+                  kX64##Opcode == kX64I16x8UConvertF16x8 ||                   \
+                  kX64##Opcode == kX64F16x8SConvertI16x8 ||                   \
+                  kX64##Opcode == kX64F16x8UConvertI16x8) {                   \
+      sequence()->MarkUsesSimd256Registers();                                 \
+    }                                                                         \
     Emit(kX64##Opcode, g.DefineAsRegister(node), g.UseRegister(op.input(0))); \
   }
 SIMD_UNOP_LIST(VISIT_SIMD_UNOP)
 #undef VISIT_SIMD_UNOP
 #undef SIMD_UNOP_LIST
 
-#define VISIT_SIMD_UNOP_LANE_SIZE_VECTOR_LENGTH(Name, Opcode, LaneSize, \
-                                                VectorLength)           \
-  void InstructionSelector::Visit##Name(OpIndex node) {                 \
-    X64OperandGenerator g(this);                                        \
-    const Operation& op = Get(node);                                    \
-    DCHECK_EQ(op.input_count, 1);                                       \
-    Emit(kX64##Opcode | LaneSizeField::encode(LaneSize) |               \
-             VectorLengthField::encode(VectorLength),                   \
-         g.DefineAsRegister(node), g.UseRegister(op.input(0)));         \
+#define VISIT_SIMD_UNOP_LANE_SIZE_VECTOR_LENGTH(Name, Opcode, lane_size,      \
+                                                vector_length)                \
+  void InstructionSelector::Visit##Name(OpIndex node) {                       \
+    X64OperandGenerator g(this);                                              \
+    const Operation& op = Get(node);                                          \
+    DCHECK_EQ(op.input_count, 1);                                             \
+    if constexpr (kX64##Opcode == kX64FSqrt && lane_size == LaneSize::kL16 && \
+                  vector_length == VectorLength::kV128) {                     \
+      if (!UseAvx10_1()) sequence()->MarkUsesSimd256Registers();              \
+    }                                                                         \
+    Emit(kX64##Opcode | LaneSizeField::encode(lane_size) |                    \
+             VectorLengthField::encode(vector_length),                        \
+         g.DefineAsRegister(node), g.UseRegister(op.input(0)));               \
   }
 
 SIMD_UNOP_LANE_SIZE_VECTOR_LENGTH_LIST(VISIT_SIMD_UNOP_LANE_SIZE_VECTOR_LENGTH)
