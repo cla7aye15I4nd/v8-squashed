@@ -35,6 +35,7 @@ namespace internal {
 namespace maglev {
 
 enum class V8_NODISCARD EnsureTypeResult;
+enum class V8_NODISCARD CheckTypeResult;
 struct MaglevCallSiteInfo;
 class MaglevGraphBuilder;
 template <typename BaseT>
@@ -105,7 +106,7 @@ inline bool IsSupported(CpuOperation op) {
   UNREACHABLE();
 }
 
-enum class BranchResult {
+enum class V8_NODISCARD BranchResult {
   kDefault,
   kAlwaysTrue,
   kAlwaysFalse,
@@ -372,6 +373,44 @@ inline ReduceResult MaybeReduceResult::Checked() { return ReduceResult(*this); }
   if (IsEmptyNodeType(GetType(node))) {           \
     return BuildAbort(AbortReason::kUnreachable); \
   }
+
+// Aborts the current block if {result} is kEmpty; otherwise assigns {variable}
+// to (result == kTrue). Requires an unqualified BuildAbort in scope.
+#define CHECK_TYPE_OR_ABORT(variable, result)       \
+  do {                                              \
+    CheckTypeResult res = (result);                 \
+    if (res == CheckTypeResult::kEmpty) {           \
+      return BuildAbort(AbortReason::kUnreachable); \
+    }                                               \
+    variable = (res == CheckTypeResult::kTrue);     \
+  } while (false)
+
+// Like CHECK_TYPE_OR_ABORT, but returns {} (Fail) if {result} is kFalse.
+#define CHECK_TYPE_OR_BAIL(result)                    \
+  do {                                                \
+    switch (result) {                                 \
+      case CheckTypeResult::kEmpty:                   \
+        return BuildAbort(AbortReason::kUnreachable); \
+      case CheckTypeResult::kFalse:                   \
+        return {};                                    \
+      case CheckTypeResult::kTrue:                    \
+        break;                                        \
+    }                                                 \
+  } while (false)
+
+// Like CHECK_TYPE_OR_ABORT, but returns {value} if {result} is kTrue.
+// {value} is evaluated lazily (only when {result} is kTrue).
+#define RETURN_IF_CHECK_TYPE(result, value)           \
+  do {                                                \
+    switch (result) {                                 \
+      case CheckTypeResult::kEmpty:                   \
+        return BuildAbort(AbortReason::kUnreachable); \
+      case CheckTypeResult::kTrue:                    \
+        return value;                                 \
+      case CheckTypeResult::kFalse:                   \
+        break;                                        \
+    }                                                 \
+  } while (false)
 
 template <typename BaseT>
 concept ReducerBaseWithKNA = requires(BaseT* b) { b->known_node_aspects(); };
@@ -1424,6 +1463,10 @@ class MaglevReducer {
   bool IsOriginalRegExpPrototypeMethod(compiler::MapRef regexp_initial_map,
                                        compiler::NameRef name,
                                        compiler::JSFunctionRef original);
+  // Returns {regexp}.lastIndex as an Int32 if KNA already knows it holds a
+  // non-negative Smi constant, without emitting any loads or deopt checks.
+  // Aborts with kUnreachable if the known lastIndex has an empty type.
+  MaybeReduceResult TryGetKnownNonNegativeSmiRegExpLastIndex(ValueNode* regexp);
   // Deopts unless {regexp}.lastIndex is a non-negative Smi, which the fast
   // regexp builtins require, and returns it as an Int32.
   ReduceResult BuildCheckRegExpLastIndex(ValueNode* regexp);
@@ -1434,21 +1477,23 @@ class MaglevReducer {
   // Calls a fast regexp builtin through {call_exec}, unless the quick check of
   // {regexp} shows that it cannot match {subject}; the result is then
   // {no_match_result}. {literal_data} is the result of
-  // TryGetFreshRegExpLiteralData for {regexp}. {mode} names the builtin's start
-  // index. Beyond the lastIndex reset that the quick check does, a failing call
-  // must have no side effects.
+  // TryGetFreshRegExpLiteralData for {regexp}. If {known_last_index} is
+  // non-null, it is an already-validated non-negative Smi value as Int32.
+  // {mode} names the builtin's start index. Beyond the lastIndex reset that
+  // the quick check does, a failing call must have no side effects.
   template <typename CallExec>
   ReduceResult BuildRegExpExecUnlessQuickCheckRejects(
       ValueNode* regexp, ValueNode* literal_data, ValueNode* subject,
       RegExpExecQuickCheckRejects::Mode mode, RootIndex no_match_result,
-      CallExec&& call_exec);
+      CallExec&& call_exec, ValueNode* known_last_index = nullptr);
   // Reduces a call to a RegExp.prototype method on a receiver with the initial
   // RegExp map to a fast builtin. {call_builtin} emits that call, given the
   // native context, the regexp and the string argument. Pass {original_exec}
   // for a method that looks up exec, which then must be unmodified.
   template <typename CallBuiltin>
   MaybeReduceResult TryReduceFastRegExpPrototypeMethod(
-      CallArguments& args, std::string_view method_name,
+      compiler::JSFunctionRef target, CallArguments& args,
+      std::string_view method_name,
       compiler::OptionalJSFunctionRef original_exec, RootIndex no_match_result,
       CallBuiltin&& call_builtin);
 
@@ -1839,8 +1884,8 @@ class MaglevReducer {
   MaybeReduceResult TryFoldTestTypeOf(
       ValueNode* input, interpreter::TestTypeOfFlags::LiteralFlag literal);
 
-  V8_NODISCARD bool CheckType(ValueNode* node, NodeType type,
-                              NodeType* old = nullptr) {
+  CheckTypeResult CheckType(ValueNode* node, NodeType type,
+                            NodeType* old = nullptr) {
     return known_node_aspects().CheckType(broker(), node, type, old);
   }
   V8_NODISCARD NodeType CheckTypes(ValueNode* node,

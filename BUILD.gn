@@ -802,10 +802,8 @@ if (v8_enable_short_builtin_calls &&
 if (v8_enable_sandbox == "") {
   # TODO(saelo, v8:11880) remove dependency on v8_enable_external_code_space
   # once that is enabled everywhere by default.
-  # TODO(chromium:1325784) the sandbox is not currently supported in Chromium
-  # on Fuchsia.
-  v8_enable_sandbox = v8_enable_pointer_compression_shared_cage &&
-                      v8_enable_external_code_space && target_os != "fuchsia"
+  v8_enable_sandbox =
+      v8_enable_pointer_compression_shared_cage && v8_enable_external_code_space
 }
 
 if (v8_enable_generated_code_validator == "") {
@@ -4508,6 +4506,7 @@ v8_header_set("v8_internal_headers") {
     "src/compiler/turboshaft/fast-api-call-lowering-reducer.h",
     "src/compiler/turboshaft/fast-hash.h",
     "src/compiler/turboshaft/field-macro.inc",
+    "src/compiler/turboshaft/float64-mod-lowering-reducer.h",
     "src/compiler/turboshaft/graph-builder.h",
     "src/compiler/turboshaft/graph-visualizer.h",
     "src/compiler/turboshaft/graph.h",
@@ -5465,6 +5464,7 @@ v8_header_set("v8_internal_headers") {
       "src/wasm/jump-table-assembler.h",
       "src/wasm/leb-helper.h",
       "src/wasm/local-decl-encoder.h",
+      "src/wasm/local-liveness.h",
       "src/wasm/module-compiler.h",
       "src/wasm/module-decoder-impl.h",
       "src/wasm/module-decoder.h",
@@ -7096,6 +7096,7 @@ v8_cluster_source_set("v8_base_without_compiler") {
       "src/wasm/function-compiler.cc",
       "src/wasm/jump-table-assembler.cc",
       "src/wasm/local-decl-encoder.cc",
+      "src/wasm/local-liveness.cc",
       "src/wasm/module-compiler.cc",
       "src/wasm/module-decoder.cc",
       "src/wasm/module-instantiate.cc",

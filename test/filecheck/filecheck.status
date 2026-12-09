@@ -126,9 +126,4 @@
   'wasm/regress-509312806': [SKIP],
 }],  # 'verify_predictable'
 
-['gc_stress or variant in (stress_incremental_marking, stress_concurrent_allocation)', {
-  # Asserts that no GCs occur inside V8.Execute.
-  'bundle-reprl-drain-interrupts': [SKIP],
-}],  # gc_stress or variant in (stress_incremental_marking, stress_concurrent_allocation)
-
 ]

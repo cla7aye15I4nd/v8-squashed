@@ -163,7 +163,8 @@ class V8_EXPORT_PRIVATE MaglevGraphOptimizer {
       std::optional<NodeType> assumed_input_type);
 
   // Returns true if reusing the cached conversion 'alt' safely preserves all
-  // required type checks for 'node'.
+  // required type checks for 'node'. Caller must rule out an empty type on
+  // 'node' when 'assumed_input_type' is set.
   bool CanReuseAlternative(ValueNode* node, ValueNode* alt,
                            UseRepresentation repr,
                            std::optional<NodeType> assumed_input_type);
@@ -186,6 +187,8 @@ class V8_EXPORT_PRIVATE MaglevGraphOptimizer {
                            AbortReason reason = AbortReason::kUnreachable);
 
   ProcessResult OverwriteWith(Opcode opcode);
+  ProcessResult OverwriteWithIfType(ValueNode* value, NodeType type,
+                                    Opcode opcode);
 
   ProcessResult ReplaceWith(ValueNode* node);
 
@@ -199,6 +202,8 @@ class V8_EXPORT_PRIVATE MaglevGraphOptimizer {
   std::optional<ProcessResult> TryFoldInt32Operation(ValueNode* node);
   template <Operation kOperation>
   std::optional<ProcessResult> TryFoldFloat64Operation(ValueNode* node);
+  std::optional<ProcessResult> TryReduceInt32ModulusToBitwiseAnd(
+      ValueNode* node);
 
   template <typename NodeT>
   ProcessResult ProcessLoadContextSlot(NodeT* node);

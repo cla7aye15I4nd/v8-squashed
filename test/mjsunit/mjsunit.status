@@ -651,6 +651,7 @@
   'compiler/inlining-exponential': [SKIP],
   # Profiler test is flaky on simulators.
   'regress/wasm/regress-574704749': [SKIP],
+  'regress/wasm/regress-588705201': [SKIP],
   'wasm/log-wasm-to-js-wrapper-callref': [SKIP],
   'wasm/log-wasm-to-js-wrapper-indirect': [SKIP],
   'es6/big-weakmap': [SKIP],
@@ -887,6 +888,7 @@
   'sandbox/regress/regress-585680021': [SKIP],
   'sandbox/regress/regress-590962346': [SKIP],
   'sandbox/regress/regress-591991751': [SKIP],
+  'sandbox/regress/regress-594076759': [SKIP],
   'sandbox/regress-537948358': [SKIP],
   'sandbox/regress-558640961': [SKIP],
   'sandbox/wasm-inlining-sigcheck': [SKIP],
@@ -1030,6 +1032,7 @@
   'regress/wasm/regress-421055121': [SKIP],
   'regress/wasm/regress-513250424': [SKIP],
   'regress/wasm/regress-520777574': [SKIP],
+  'regress/wasm/regress-588705201': [SKIP],
 
   # --wasm-wasmfx
   'regress/wasm/regress-455832038': [SKIP],
@@ -1172,6 +1175,7 @@
   'regress/wasm/regress-577318609': [SKIP],
   'regress/wasm/regress-579967867': [SKIP],
   'regress/wasm/regress-579967882': [SKIP],
+  'sandbox/regress/regress-594076759': [SKIP],
   'wasm/shared-everything/*': [SKIP],
   'wasm/subtyping-invalid': [SKIP],
 
@@ -1397,7 +1401,7 @@
  }],  # has_wasm_interpreter and variant == jitless and arch == arm64
 
 ##############################################################################
-# --future-wasm-simd-opt, only supported on arm64
+# --wasm-deep-shuffle-opt, only supported on arm64
 ['arch != arm64', {
   'wasm/half-shuffles': [SKIP],
   'wasm/redundant-shuffle-lanes': [SKIP],
@@ -2116,6 +2120,7 @@
   # The test enables the global profiler, and there can only exist one profiler
   # at a time.
   'regress/wasm/regress-574704749': [SKIP],
+  'regress/wasm/regress-588705201': [SKIP],
   'wasm/log-code-after-post-message': [SKIP],
 
   # These test cases assert on the exact amount of deopts happening between two
@@ -2159,6 +2164,7 @@
   'maglev/regress-590928508': [SKIP],
   'sandbox/regress/regress-575053489': [SKIP],
   'sandbox/regress/regress-585341230': [SKIP],
+  'sandbox/regress/regress-594607650': [SKIP],
   'turboshaft/regress-539984773': [SKIP],
   'turboshaft/regress-587014652': [SKIP],
 
@@ -2333,9 +2339,6 @@
   # Fails due to CWD changes in arguments processing.
   'd8/cwd/working_dir': [SKIP],
 
-  # https://crbug.com/556584687
-  'turboshaft/regress-508265328-*': [SKIP],
-
   # https://crbug.com/564743658
   # Flag implications override the flag setting in the test.
   'wasm/multiple-code-spaces': [SKIP],
@@ -2375,6 +2378,7 @@
 
   # Tests using a shared heap are inherently non-deterministic.
   'shared-memory/*': [SKIP],
+  'sandbox/regress/regress-594076759': [SKIP],
   'wasm/shared-everything/post-message': [SKIP],
   'wasm/shared-everything/spin-lock': [SKIP],
   'wasm/shared-everything/wait-queue': [SKIP],
@@ -2423,6 +2427,7 @@
   'regress/regress-590419631': [SKIP],
   'regress/wasm/regress-crbug-1502180': [SKIP],
   'regress/wasm/regress-574704749': [SKIP],
+  'regress/wasm/regress-588705201': [SKIP],
   'wasm/log-wasm-to-js-wrapper-callref': [SKIP],
   'wasm/log-wasm-to-js-wrapper-indirect': [SKIP],
 
@@ -2919,6 +2924,7 @@
 
 ##############################################################################
 ['no_simd_hardware == True', {
+  'wasm/deopt/deopt-dead-locals-s128': [SKIP],
   'wasm/deopt/deopt-many-params-many-locals-s128': [SKIP],
   'wasm/deopt/deopt-non-inlined-target': [SKIP],
   'wasm/deopt/deopt-untagged-parameters-s128': [SKIP],
@@ -3132,6 +3138,7 @@
   'regress/wasm/regress-421055121': [SKIP],
   'regress/wasm/regress-513250424': [SKIP],
   'regress/wasm/regress-520777574': [SKIP],
+  'regress/wasm/regress-588705201': [SKIP],
 }],  # (arch != arm64 and arch != x64 and arch != arm and arch != ia32 and arch != riscv64)
 
 ##############################################################################
@@ -3310,6 +3317,7 @@
 ['variant == stress_wasm_stack_switching', {
   # TODO(thibaudm): Fix profiler.
   'regress/wasm/regress-574704749': [SKIP],
+  'regress/wasm/regress-588705201': [SKIP],
   'wasm/log-wasm-to-js-wrapper-callref': [SKIP],
   'wasm/log-wasm-to-js-wrapper-indirect': [SKIP],
 }],
@@ -3336,7 +3344,8 @@
   'regress/wasm/regress-364667545': [SKIP],
   'regress/wasm/regress-361123483': [SKIP],
   'regress/wasm/regress-361717714': [SKIP],
-  'regress/wasm/regress-578382734': [SKIP]
+  'regress/wasm/regress-578382734': [SKIP],
+  'regress/wasm/regress-588705201': [SKIP],
 }],  # cet_shadow_stack
 
 ##############################################################################
@@ -3453,6 +3462,7 @@
   'regress/wasm/regress-562455563': [SKIP],
   'regress/wasm/regress-573446890': [SKIP],
   'regress/wasm/regress-574704749': [SKIP],
+  'regress/wasm/regress-588705201': [SKIP],
   'wasm/interrupt-worker-with-perf': [SKIP],
   'wasm/liftoff-trap-handler': [SKIP],
   'wasm/log-code-after-post-message': [SKIP],

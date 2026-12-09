@@ -27,6 +27,7 @@
 #include "src/flags/flags.h"
 #include "src/handles/global-handles-inl.h"
 #include "src/heap/heap-inl.h"  // For NextDebuggingId.
+#include "src/heap/safepoint.h"
 #include "src/init/bootstrapper.h"
 #include "src/interpreter/bytecode-array-iterator.h"
 #include "src/logging/counters.h"
@@ -39,6 +40,7 @@
 #include "src/objects/js-promise-inl.h"
 #include "src/objects/slots.h"
 #include "src/sandbox/check.h"
+#include "src/sandbox/js-dispatch-table-inl.h"
 #include "src/snapshot/embedded/embedded-data.h"
 
 #if V8_ENABLE_WEBASSEMBLY
@@ -2003,32 +2005,61 @@ class DiscardBaselineCodeVisitor : public ThreadVisitor {
  private:
   Tagged<SharedFunctionInfo> shared_;
 };
+
+// Resets all JSDispatchTable entries of this isolate whose code satisfies
+// |should_reset| to the InterpreterEntryTrampoline. A FeedbackCell owns the
+// entry that the closures created from it share and keeps it alive while no
+// such closure exists, so a heap walk for JSFunctions would miss those
+// entries. Callers must hold a safepoint.
+template <typename Predicate>
+void ResetDispatchEntriesToInterpreter(Isolate* isolate,
+                                       Predicate should_reset) {
+  isolate->heap()->safepoint()->AssertActive();
+  DisallowGarbageCollection no_gc;
+  Tagged<Code> trampoline =
+      isolate->builtins()->code(Builtin::kInterpreterEntryTrampoline);
+  JSDispatchTable& jdt = isolate->js_dispatch_table();
+  jdt.IterateActiveEntriesIn(
+      isolate->heap()->js_dispatch_table_space(), [&](JSDispatchHandle handle) {
+        if (!should_reset(jdt.GetCode(handle))) return;
+        // No write barrier: the trampoline is an immortal builtin, and no new
+        // reference to the entry is stored in a heap object.
+        jdt.SetCodeNoWriteBarrier(handle, trampoline, isolate);
+        // Keep in sync with JSFunction::UpdateCodeImpl().
+        if (V8_UNLIKELY(v8_flags.log_function_events)) {
+          jdt.SetTieringRequest(
+              handle, TieringBuiltin::kFunctionLogNextExecution, isolate);
+        }
+      });
+}
 }  // namespace
 
-void Debug::DiscardBaselineCode(Tagged<SharedFunctionInfo> shared) {
+void Debug::DiscardBaselineCode(DirectHandle<SharedFunctionInfo> shared) {
   RCS_SCOPE(isolate_, RuntimeCallCounterId::kDebugger);
   DCHECK(shared->HasBaselineCode());
   if (v8_flags.trace_baseline) {
     PrintF("[Sparkplug] discarding baseline code for ");
-    ShortPrint(shared);
+    ShortPrint(*shared);
     PrintF("\n");
   }
-  DiscardBaselineCodeVisitor visitor(shared);
+  DiscardBaselineCodeVisitor visitor(*shared);
   visitor.VisitThread(isolate_, isolate_->thread_local_top());
   isolate_->thread_manager()->IterateArchivedThreads(&visitor);
-  // TODO(v8:11429): Avoid this heap walk somehow.
-  HeapObjectIterator iterator(isolate_->heap());
-  auto trampoline = BUILTIN_CODE(isolate_, InterpreterEntryTrampoline);
-  shared->FlushBaselineCode();
-  for (Tagged<HeapObject> obj = iterator.Next(); !obj.is_null();
-       obj = iterator.Next()) {
-    if (IsJSFunction(obj)) {
-      Tagged<JSFunction> fun = Cast<JSFunction>(obj);
-      if (fun->shared() == shared && fun->ActiveTierIsBaseline(isolate_)) {
-        fun->UpdateCode(isolate_, *trampoline);
-      }
-    }
-  }
+  // Like the heap walk that this replaces, stop background threads: they can
+  // allocate dispatch table entries while the table is iterated. This does
+  // not pause concurrent marking.
+  SafepointScope safepoint(isolate_, SafepointKind::kIsolate);
+  DisallowGarbageCollection no_gc;
+  // The SharedFunctionInfo is in sandbox memory, so load its baseline code
+  // only once: the entries that are reset must hold the Code object that is
+  // flushed here.
+  Tagged<Code> baseline_code = shared->FlushBaselineCode();
+  // Entries can hold builtin Code, which is not in trusted space, so compare
+  // full pointers.
+  ResetDispatchEntriesToInterpreter(isolate_,
+                                    [baseline_code](Tagged<Code> code) {
+                                      return code.SafeEquals(baseline_code);
+                                    });
 }
 
 void Debug::DiscardAllBaselineCode() {
@@ -2038,18 +2069,16 @@ void Debug::DiscardAllBaselineCode() {
   }
   DiscardBaselineCodeVisitor visitor;
   visitor.VisitThread(isolate_, isolate_->thread_local_top());
+  // The iterator also holds the safepoint that
+  // ResetDispatchEntriesToInterpreter() needs, so it must stay above that call.
   HeapObjectIterator iterator(isolate_->heap());
-  auto trampoline = BUILTIN_CODE(isolate_, InterpreterEntryTrampoline);
   isolate_->thread_manager()->IterateArchivedThreads(&visitor);
+  ResetDispatchEntriesToInterpreter(isolate_, [](Tagged<Code> code) {
+    return code->kind() == CodeKind::BASELINE;
+  });
   for (Tagged<HeapObject> obj = iterator.Next(); !obj.is_null();
        obj = iterator.Next()) {
-    if (IsJSFunction(obj)) {
-      Tagged<JSFunction> fun = Cast<JSFunction>(obj);
-      if (fun->ActiveTierIsBaseline(isolate_)) {
-        fun->UpdateCode(isolate_, *trampoline);
-      }
-    } else if (IsSharedFunctionInfo(obj)) {
-      Tagged<SharedFunctionInfo> shared = Cast<SharedFunctionInfo>(obj);
+    if (Tagged<SharedFunctionInfo> shared; TryCast(obj, &shared)) {
       if (shared->HasBaselineCode()) {
         shared->FlushBaselineCode();
       }
@@ -2061,7 +2090,7 @@ void Debug::DeoptimizeFunction(DirectHandle<SharedFunctionInfo> shared) {
   RCS_SCOPE(isolate_, RuntimeCallCounterId::kDebugger);
 
   if (shared->HasBaselineCode()) {
-    DiscardBaselineCode(*shared);
+    DiscardBaselineCode(shared);
   }
   Deoptimizer::DeoptimizeAllOptimizedCodeWithFunction(isolate_, shared);
 }
@@ -2705,22 +2734,26 @@ void Debug::RemoveBreakInfoAndMaybeFree(DirectHandle<DebugInfo> debug_info) {
 
 bool Debug::IsBreakAtReturn(JavaScriptFrame* frame) {
   RCS_SCOPE(isolate_, RuntimeCallCounterId::kDebugger);
-  HandleScope scope(isolate_);
+  DisallowGarbageCollection no_gc;
 
-  // Get the executing function in which the debug break occurred.
-  DirectHandle<SharedFunctionInfo> shared(frame->function()->shared(),
-                                          isolate_);
+  if (!frame->is_interpreted()) return false;
 
-  // With no debug info there are no break points, so we can't be at a return.
-  Handle<DebugInfo> debug_info;
-  if (!ToHandle(isolate_, TryGetDebugInfo(*shared), &debug_info) ||
-      !debug_info->HasBreakInfo()) {
+  Tagged<SharedFunctionInfo> shared = frame->function()->shared();
+  std::optional<Tagged<DebugInfo>> debug_info = TryGetDebugInfo(shared);
+
+  InterpretedFrame* interpreted_frame = InterpretedFrame::cast(frame);
+  Tagged<BytecodeArray> bytecode_array = interpreted_frame->GetBytecodeArray();
+  if (debug_info.has_value() &&
+      debug_info.value()->HasInstrumentedBytecodeArray() &&
+      bytecode_array == debug_info.value()->DebugBytecodeArray(isolate_)) {
+    bytecode_array = debug_info.value()->OriginalBytecodeArray(isolate_);
+  }
+  int bytecode_offset = interpreted_frame->GetBytecodeOffset();
+  if (bytecode_offset < 0 || bytecode_offset >= bytecode_array->length()) {
     return false;
   }
-
-  DCHECK(!frame->is_optimized());
-  BreakLocation location = BreakLocation::FromFrame(debug_info, frame);
-  return location.IsReturn();
+  return bytecode_array->get(bytecode_offset) ==
+         interpreter::Bytecodes::ToByte(interpreter::Bytecode::kReturn);
 }
 
 DirectHandle<FixedArray> Debug::GetLoadedScripts() {

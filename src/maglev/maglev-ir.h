@@ -150,6 +150,7 @@ class ExceptionHandlerInfo;
   V(Int32Multiply)                             \
   V(Int32MultiplyOverflownBits)                \
   V(Int32Divide)                               \
+  V(Int32Modulus)                              \
   V(Int32Max)                                  \
   V(Int32Min)                                  \
   V(Int32Increment)                            \
@@ -545,6 +546,7 @@ class ExceptionHandlerInfo;
   V(BranchIfFloat64Compare)                  \
   V(BranchIfUndefinedOrNull)                 \
   V(BranchIfUndetectable)                    \
+  V(BranchIfTypeOf)                          \
   V(BranchIfJSReceiver)                      \
   V(BranchIfTypedArrayBounds)
 
@@ -3483,6 +3485,7 @@ DEF_INT32_BINARY_NODE(Add)
 DEF_INT32_BINARY_NODE(Subtract)
 DEF_INT32_BINARY_NODE(Multiply)
 DEF_INT32_BINARY_NODE(Divide)
+DEF_INT32_BINARY_NODE(Modulus)
 DEF_INT32_BINARY_NODE(BitwiseAnd)
 DEF_INT32_BINARY_NODE(BitwiseOr)
 DEF_INT32_BINARY_NODE(BitwiseXor)
@@ -12308,6 +12311,36 @@ class BranchIfUndetectable
 
  private:
   using CheckTypeBitField = NextBitField<CheckType, 1>;
+};
+
+class BranchIfTypeOf : public BranchControlNodeT<1, BranchIfTypeOf> {
+ public:
+  using LiteralFlag = interpreter::TestTypeOfFlags::LiteralFlag;
+
+  explicit BranchIfTypeOf(uint64_t bitfield, LiteralFlag literal,
+                          BasicBlockRef* if_true_refs,
+                          BasicBlockRef* if_false_refs)
+      : Base(LiteralBitField::update(bitfield, literal), if_true_refs,
+             if_false_refs) {
+    DCHECK_NE(literal, LiteralFlag::kOther);
+  }
+
+  DECLARE_INPUTS(Condition)
+  DECLARE_INPUT_TYPES(Tagged)
+
+  LiteralFlag literal() const { return LiteralBitField::decode(bitfield()); }
+  void set_literal(LiteralFlag literal) {
+    DCHECK_NE(literal, LiteralFlag::kOther);
+    set_bitfield(LiteralBitField::update(bitfield(), literal));
+  }
+
+  void SetValueLocationConstraints();
+  void GenerateCode(MaglevAssembler*, const ProcessingState&);
+  void PrintParams(std::ostream&) const;
+
+ private:
+  using LiteralBitField = NextBitField<LiteralFlag, 4>;
+  static_assert(static_cast<uint8_t>(LiteralFlag::kOther) < (1 << 4));
 };
 
 class BranchIfJSReceiver : public BranchControlNodeT<1, BranchIfJSReceiver> {

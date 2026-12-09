@@ -284,8 +284,15 @@ void MarkingVisitorBase<ConcreteVisitor>::VisitCppHeapPointer(
   Address cpp_heap_pointer = slot.load();
 #endif  // !V8_COMPRESS_POINTERS
   if (cpp_heap_pointer) {
-    local_marking_worklists_->cpp_marking_state()->MarkAndPush(
-        reinterpret_cast<void*>(cpp_heap_pointer));
+    if (local_marking_worklists_->cpp_marking_state()) {
+      local_marking_worklists_->cpp_marking_state()->MarkAndPush(
+          reinterpret_cast<void*>(cpp_heap_pointer));
+    } else {
+      // CppHeap is not participating in this major GC (JS-only major GC with
+      // stack when conservative stack scanning is unsupported). The CHPT entry
+      // was still marked above.
+      DCHECK(!heap_->CanCollectCppHeapWithStack());
+    }
   }
 }
 
@@ -628,7 +635,8 @@ size_t MarkingVisitorBase<ConcreteVisitor>::VisitFixedArrayWithProgressTracker(
       }
     }
     concrete_visitor()
-        ->template VisitMapPointerIfNeeded<VisitorId::kVisitFixedArray>(object);
+        ->template VisitMapPointerIfNeeded<VisitorId::kVisitFixedArray>(object,
+                                                                        map);
     start = FixedArray::BodyDescriptor::kStartOffset;
     end = std::min(size, MarkingProgressTracker::kChunkSize);
   } else {
@@ -793,7 +801,7 @@ template <typename ConcreteVisitor>
 size_t MarkingVisitorBase<ConcreteVisitor>::VisitDescriptorArray(
     Tagged<Map> map, Tagged<DescriptorArray> array, MaybeObjectSize) {
   this->template VisitMapPointerIfNeeded<VisitorId::kVisitDescriptorArray>(
-      array);
+      array, map);
   const int size = DescriptorArray::BodyDescriptor::SizeOf(map, array);
   VisitPointers(array, array->GetFirstPointerSlot(),
                 array->GetDescriptorSlot(0));

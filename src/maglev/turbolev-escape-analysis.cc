@@ -1182,12 +1182,12 @@ class FieldValuesTracker : public CandidateAnalyzer {
       // the elider once we're sure that we're going to need them.
       Phi* phi = NodeBase::New<Phi>(zone(), predecessor_count, state.value(),
                                     kFakeOwner);
-#ifdef V8_ENABLE_MAGLEV_GRAPH_PRINTER
-      // TODO(dmercadier): should we register Phis only once we're sure that
-      // we'll add them to the graph? (which happens in
-      // EliderBase::PostProcessBasicBlock)
-      labeller()->RegisterNode(phi);
-#endif
+      if (data_.compilation_info->has_graph_labeller()) {
+        // TODO(dmercadier): should we register Phis only once we're sure that
+        // we'll add them to the graph? (which happens in
+        // EliderBase::PostProcessBasicBlock)
+        labeller()->RegisterNode(phi);
+      }
       for (int i = 0; i < predecessor_count; i++) {
         phi->set_input(i, predecessors[i]);
       }
@@ -1929,7 +1929,8 @@ class Elider {
 
   // We constant-fold BranchIfReferenceEqual if either its left or right input
   // is an elided object.
-  ProcessResult Process(BranchIfReferenceEqual* node, const ProcessingState&) {
+  ProcessResult Process(BranchIfReferenceEqual* node,
+                        const ProcessingState& state) {
     InlinedAllocation* left_alloc =
         data_.TryGetCandidateInlinedAllocation(node->LeftInput().node());
     InlinedAllocation* right_alloc =
@@ -1939,20 +1940,10 @@ class Elider {
       return ProcessResult::kContinue;
     }
 
-    // TODO(dmercadier): when folding this branch, we should also mark the
-    // non-taken side as Unreachable (eg, by calling RemovePredecessorFollowing
-    // and set_may_have_unreachable_blocks).
-    BasicBlock* target;
-    if (left_alloc && right_alloc) {
-      // Both left and right inputs were elided, checking if they are the same
-      // object or not.
-      target = left_alloc == right_alloc ? node->if_true() : node->if_false();
-    } else {
-      // Only one input was elided ==> they can't be the same object.
-      target = node->if_false();
-    }
-    node->OverwriteWith<Jump>();
-    node->Cast<Jump>()->set_target(target);
+    // If both inputs were elided, check whether they are the same allocation;
+    // if only one was elided, they cannot be the same object.
+    bool if_true = left_alloc && right_alloc && left_alloc == right_alloc;
+    data_.graph->FoldBranch(state.block(), if_true);
     return ProcessResult::kRevisit;
   }
 
@@ -2048,6 +2039,10 @@ void EscapeAnalysis::ElideCandidates() {
   GraphMultiProcessor<FieldValuesRestorer, Elider, DeoptFrameUpdater> processor(
       FieldValuesRestorer{data_}, Elider{data_}, DeoptFrameUpdater{data_});
   processor.ProcessGraph(data_.graph);
+
+  if (data_.graph->may_have_unreachable_blocks()) {
+    data_.graph->RemoveUnreachableBlocks();
+  }
 }
 
 namespace {

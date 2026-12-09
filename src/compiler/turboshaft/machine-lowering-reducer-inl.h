@@ -2516,6 +2516,36 @@ class MachineLoweringReducer : public StringMapChecksReducer<Next> {
     UNREACHABLE();
   }
 
+  V<Word32> REDUCE(Word32SignedModTruncating)(V<Word32> left, V<Word32> right) {
+    if (int32_t right_cst;
+        __ matcher().MatchIntegralWord32Constant(right, &right_cst)) {
+      if (right_cst == 0 || right_cst == 1 || right_cst == -1) {
+        return __ Word32Constant(0);
+      }
+      return __ Int32Mod(left, right);
+    }
+
+    // Skip eager deopts and guard only rhs equal to 0 or -1 where signed
+    // division traps.
+    Label<> slow(this);
+    Label<Word32> done(this);
+
+    GOTO_IF(UNLIKELY(__ Int32LessThan(left, 0)), slow);
+    GOTO_IF(UNLIKELY(__ Int32LessThanOrEqual(right, 0)), slow);
+    GOTO(done, BuildUint32Mod(left, right));
+
+    if (BIND(slow)) {
+      // Unsigned rhs + 1 <= 1 matches 0 and -1, which always give a zero
+      // truncated remainder and are the divisors where signed division can
+      // trap.
+      GOTO_IF(__ Uint32LessThanOrEqual(__ Word32Add(right, 1), 1), done, 0);
+      GOTO(done, __ Int32Mod(left, right));
+    }
+
+    BIND(done, result);
+    return result;
+  }
+
   V<BigInt> REDUCE(BigIntBinop)(V<BigInt> left, V<BigInt> right,
                                 V<EagerFrameState> frame_state,
                                 BigIntBinopOp::Kind kind) {
@@ -4601,15 +4631,14 @@ class MachineLoweringReducer : public StringMapChecksReducer<Next> {
 
 #ifdef V8_ENABLE_CONTINUATION_PRESERVED_EMBEDDER_DATA
   V<Object> REDUCE(GetContinuationPreservedEmbedderData)() {
-    return __ LoadOffHeap(
-        __ IsolateField(IsolateFieldId::kContinuationPreservedEmbedderData),
-        MemoryRepresentation::UncompressedTaggedPointer());
+    return __ template LoadIsolateField<
+        IsolateFieldId::kContinuationPreservedEmbedderData>();
   }
 
   V<None> REDUCE(SetContinuationPreservedEmbedderData)(V<Object> data) {
     __ StoreOffHeap(
         __ IsolateField(IsolateFieldId::kContinuationPreservedEmbedderData),
-        data, MemoryRepresentation::UncompressedTaggedPointer());
+        data, MemoryRepresentation::AnyUncompressedTagged());
     return {};
   }
 #endif  // V8_ENABLE_CONTINUATION_PRESERVED_EMBEDDER_DATA
