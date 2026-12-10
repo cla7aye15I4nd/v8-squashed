@@ -3797,9 +3797,10 @@ bool Heap::InvokeNearHeapLimitCallback() {
     void* data = near_heap_limit_callbacks_.back().second;
     size_t heap_limit = callback(data, limits()->max_old_generation_size(),
                                  limits()->initial_max_old_generation_size());
-    if (heap_limit > limits()->max_old_generation_size()) {
-      limits()->SetMaximumSize(
-          std::min(heap_limit, kAllocatorLimitOnMaxOldGenerationSize));
+    size_t new_heap_limit =
+        std::min(heap_limit, kAllocatorLimitOnMaxOldGenerationSize);
+    if (new_heap_limit > limits()->max_old_generation_size()) {
+      limits()->SetMaximumSize(new_heap_limit);
       return true;
     }
   }
@@ -7043,7 +7044,7 @@ Tagged<GcSafeCode> Heap::GcSafeGetCodeFromInstructionStream(
       UncheckedCast<InstructionStream>(instruction_stream);
   DCHECK(!istream.is_null());
   DCHECK(GcSafeInstructionStreamContains(istream, inner_pointer));
-  return UncheckedCast<GcSafeCode>(istream->raw_code(kAcquireLoad));
+  return UncheckedCast<GcSafeCode>(istream->raw_code(isolate(), kAcquireLoad));
 }
 
 bool Heap::GcSafeInstructionStreamContains(
@@ -7056,7 +7057,7 @@ bool Heap::GcSafeInstructionStreamContains(
   if (Builtins::IsBuiltinId(builtin_lookup_result)) {
     // Builtins don't have InstructionStream objects.
     DCHECK(!Builtins::IsBuiltinId(
-        instruction_stream->code(kAcquireLoad)->builtin_id()));
+        instruction_stream->code(isolate(), kAcquireLoad)->builtin_id()));
     return false;
   }
 

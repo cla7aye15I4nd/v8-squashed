@@ -62,7 +62,7 @@ It is C++ code in the V8 tree, so that the V8 team can own and change it. It bui
 | `d8/` | The code that d8 links for Redline (`v8_redline=true`): the REPRL file descriptors, the `redline()` builtin and the coverage runtime. It started as a copy of `src/fuzzilli`. |
 | `fast/` | FAST: the AST, the arena, the lexer, the parser, the printer and the scope analysis. |
 | `core/` | `Program`, `Builder`, `Environment`, `Component`, the random generator, the selection interface and the tunables. |
-| `generators/`, `mutators/` | The generators with their shared expression synthesis (`CodeGen`), and the mutators. |
+| `generators/`, `mutators/` | The generators with their shared expression synthesis (`CodeGen`), the mutators, and the `SelfDiff` harness code of `redline selfdiff` (`mutators/self_diff.h`). |
 | `corpus/` | The shared corpus and the seed and partner strategies. |
 | `minimizer/` | The minimizer and its reducers. |
 | `engine/` | The configuration, the stages, the fuzzer and its workers, the shared coverage, the crash signatures, the amplify step, the importer, exception salvage and the prelude. |
@@ -234,9 +234,8 @@ A new function gets parameter types that enough visible variables have, as in Fu
 `JitOptimize`, `JitBaseline` and `HotLoop` can also compile a method, a getter, a setter or a class constructor of a visible variable.
 The calls then use the receiver (`o.m()`, `get.call(o)`, `new C()`). Thus `this` and the home object have their usual values in the compiled code.
 
-A **mutator** changes a program. Mutators insert generated code (`CodeGen`, `JitStress`, `JitCompound`, `WasmInsert`, `WasmJsDrive`) or change code in place (`Input`, `Operation`, `Expression`, `PropertyAccessor`, `Call`, `CallSiteStress`, `WasmByteFlip`).
-Other mutators copy code from a partner (`Splice`, `Combine`), change the structure (`Remove`, `Wrap`, `Duplicate`, `Reorder`), or ask the target (`Explore`, `Probing`, `Fixup`).
-`WasmByteFlip` has weight 0 by default and makes blind byte changes to one `WasmBytesLiteral` after the 8-byte header.
+A **mutator** changes a program. Mutators insert generated code (`CodeGen`, `JitStress`, `JitCompound`, `WasmInsert`, `WasmJsDrive`) or change code in place (`Input`, `Operation`, `Expression`, `PropertyAccessor`, `Call`, `CallSiteStress`).
+Other mutators copy code from a partner (`Splice`, `Combine`), change the structure (`Wrap`, `Duplicate`, `Reorder`), or ask the target (`Explore`, `Probing`, `Fixup`).
 `WasmInvalid` has weight 0 by default and writes a typed invalid `WasmBytesLiteral` inside a guarded try block (`wasm/invalid_edit.h`).
 `WasmInsert` has weight 0 by default and inserts typed instruction sequences into reachable points of one `WasmBytesLiteral` function body.
 It inserts void sequences, transforms the stack top, replaces leaf values or wraps a contiguous instruction span in a control block.
@@ -249,7 +248,7 @@ The facility modes cover worker threads, buffer and table life cycles, module an
 Only `module_lifecycle_weight` among the facility modes defaults to 1.
 The other facility mode weights and `tier_debug_chance` default to 0 because they add non-determinism or keep debug state.
 Older `d8` builds do not clear Wasm debug state during REPRL resets.
-A later `Remove` or `Splice` edit could drop `%WasmLeaveDebugging()` and keep the worker in debug mode.
+A later `Splice` edit can drop `%WasmLeaveDebugging()` and keep the worker in debug mode.
 REPRL resets also do not remove the isolate listener added by `%EnableCodeLoggingForTesting()`, so `code_logging_chance` defaults to 0.
 The `js-inline` mode (`js_inline_weight` defaults to 0) exercises JS-to-Wasm and Wasm-to-JS inlining, OSR callers, eager deopts, GC roundtrips and well-known imports.
 The `cross-link` mode (`cross_link_weight` defaults to 0) links imports across Wasm modules and top-level JavaScript functions.
@@ -292,7 +291,8 @@ The prefix values are primitives, arrays, objects, regexps, symbols, typed array
 It also adds resizable buffers and special values such as `%GetHoleNaN()`.
 
 **Runtime-assisted mutators.** A type guess from the source does not tell which properties a value has. `Explore` and `Probing` ask the target instead.
-They insert probes, and the worker runs the instrumented program once with a helper script in front, at 4 times the timeout (`explore.timeout_factor`).
+They insert probes, and the worker runs the instrumented program once with a helper script in front.
+The timeout is `explore.timeout_factor` times the target timeout (default 4, set to 1 by built-in presets).
 The helper writes its findings to the fuzzout channel. The mutator turns the findings into ordinary code and removes the probes.
 `Explore` examines a variable and does an action that fits its value. `Probing` installs properties that the program asks an object for but the object does not have.
 As in Fuzzilli, the probes of `Explore` and `Probing` go right after the definitions of some variables. A cap and a lower cap in loop bodies limit their number.
@@ -358,7 +358,8 @@ For each execution, Redline writes the script, sends a command and waits for a s
   With `d8_trials` (`--d8-trials=PATH`), each draw also adds the d8 trials of a `clusterfuzz_trials_config.json` file of V8, with their probabilities and their `contradicts` lists.
   In normal mode, a draw can start from the `// Flags:` set of an imported test (`flags.imported_chance`).
   It can also start from a random flag set that found more new edges than the mean (`flags.affinity_chance`).
-  The importer removes the `// Flags:` flags that the denylist of `tools/clusterfuzz/js_fuzzer/exceptions.js` rejects, and the flags that write logs or traces (`IsAllowedTestFlag`).
+  The importer removes the `// Flags:` flags that `tools/clusterfuzz/js_fuzzer/exceptions.js` rejects (`IsAllowedTestFlag`).
+  It also removes the flags that write logs or traces, or suppress failed checks.
   `Program::flags` keeps resource-limit flags for that seed, and `FilterImportedFlags` removes those limit flags before `RecordImportedFlags` adds a set to the shared pool.
   A mutant gets the flags of its parents (`Program::flags`, at most 6). A worker prefers a seed that shares a flag with its process (`flags.seed_affinity_tries`).
   Redline saves `Program::flags` in the `// redline-flags:` comment of a corpus file (5.7). A program that Redline reads again from `DIR/corpus` gets these flags back.
@@ -717,6 +718,7 @@ The loader ignores unknown top-level keys, and unknown keys in some blocks, for 
 A preset can add d8 flags for its area (`d8_extra_args`) and change the weights of generators and mutators.
 It can also give each new target process random extra d8 flags (`randomize_d8_flags`, section 5.4).
 Each preset selects `rarity`, `rarity-partner` and `adaptive`. Without a preset, the defaults are `uniform`, `uniform-partner` and `weighted`.
+Each built-in preset sets `prelude.on_demand` to 1 and `explore.timeout_factor` to 1.
 
 | Preset | d8 flags added | Higher weights |
 |---|---|---|
@@ -773,7 +775,7 @@ Also, the AST of V8 lives in a Zone that belongs to an Isolate.
 - `redline roundtrip --rename` tests the analysis. It renames each binding that it can rename safely, and checks that the program behaves the same.
 - Mutators and generators edit a program through a `Builder` (`core/builder.h`): a copy of the tree, its analyses and edit operations.
   The Builder knows the syntactic context of each position and the visible variables, each with a coarse type guess. The guess is not a type system.
-- `EscapingBindings` finds the declarations that a removal or a move would separate from their uses. `Remove`, `Wrap` and `Reorder` use it.
+- `EscapingBindings` finds the declarations that a removal or a move would separate from their uses. `Wrap` and `Reorder` use it.
 
 ### 9.4 New JavaScript features
 
@@ -912,7 +914,7 @@ Every Wasm edit from these secondary parsers still passes V8 checking (`CheckFun
 
 ### 14.6 Edit selection, synthesis families, and tunable naming
 
-**Registration and applicability.** All Wasm mutators (`WasmByteFlip`, `WasmInsert`, `WasmModuleEdit`, `WasmJsDrive`, `WasmInvalid`) construct with weight `0` (`mutators/mutator.h`). `WasmModule` and `V8WasmModule` also register at weight `0`. `presets/wasm.json` enables `WasmModule`, `V8WasmModule`, `WasmInsert`, `WasmJsDrive`, `WasmModuleEdit`, and `WasmInvalid` with their Wasm tunables alongside JS and JIT generators (`JitOptimize`, `OsrLoop`, `TypedArrayOps`) under `fuzzilli-wasm`. Other runs activate Wasm mutators via presets, `--mutator`, `--mutator-weights`, or `--tunable`.
+**Registration and applicability.** All Wasm mutators (`WasmInsert`, `WasmModuleEdit`, `WasmJsDrive`, `WasmInvalid`) construct with weight `0` (`mutators/mutator.h`). `WasmModule` and `V8WasmModule` also register at weight `0`. `presets/wasm.json` enables `WasmModule`, `V8WasmModule`, `WasmInsert`, `WasmJsDrive`, `WasmModuleEdit`, and `WasmInvalid` with their Wasm tunables alongside JS and JIT generators (`JitOptimize`, `OsrLoop`, `TypedArrayOps`) under `fuzzilli-wasm`. Other runs activate Wasm mutators via presets, `--mutator`, `--mutator-weights`, or `--tunable`.
 
 **Bucket-filtered weighted selection.** `WasmInsert` and `WasmModuleEdit` define one `*_weight` tunable per edit kind. Each collects eligible sites per bucket, filtering protected code, `unreachable_gaps`, loop throttling (`loop_edit_chance`), and missing features. It then zeroes empty buckets and draws an active kind with `rng.Weighted(...)`. In `WasmInsert` (`wasm/synth*.cc`), `RollbackGuard` restores bytes on construction failure, while section and body mutators discard temporary plans or buffers. Retries continue up to `max_attempts`. `WasmJsDrive` similarly selects eligible mode weights (`*_weight`) via `rng.Weighted(...)` after checking `max_program_*` limits.
 
@@ -931,7 +933,7 @@ Every Wasm edit from these secondary parsers still passes V8 checking (`CheckFun
 
 ### 14.7 Defaults turned off and why
 
-The table lists built-in defaults that stay off in JS and default runs. `presets/wasm.json` enables `V8WasmModule`, `WasmInsert`, `WasmJsDrive`, `WasmModuleEdit`, `WasmInvalid`, and the measured Wasm tunables (keeping `WasmByteFlip`, `tier_debug_chance`, `code_logging_chance`, `debugger_profiler_weight`, and `unmasked_mem_chance` at `0`).
+The table lists built-in defaults that stay off in JS and default runs. `presets/wasm.json` enables `V8WasmModule`, `WasmInsert`, `WasmJsDrive`, `WasmModuleEdit`, `WasmInvalid`, and the measured Wasm tunables (keeping `tier_debug_chance`, `code_logging_chance`, `debugger_profiler_weight`, and `unmasked_mem_chance` at `0`).
 
 | Area | Weight-0 or disabled default | Why it stays off by default |
 |---|---|---|
@@ -941,3 +943,59 @@ The table lists built-in defaults that stay off in JS and default runs. `presets
 | Specialized module edits | `mutators.WasmModuleEdit.{custom_section,stringref,subtype_gap}_weight = 0` | Prevents custom metadata, `kSectionStringRef`, or deep subtype gaps from skewing baseline module edits. |
 | Persistent or noisy `WasmJsDrive` modes | `tier_debug_chance`, `code_logging_chance`, `debugger_profiler_weight`, `worker_threads_weight`, `memory_lifecycle_weight`, `exceptions_stacks_weight`, `js_inline_weight`, and optional `*_chance` probes (`0`) | Avoids persistent isolate state across REPRL executions, `v8.prof` leaks, and worker or profiler noise. `presets/wasm.json` enables the safe subset while keeping `tier_debug_chance`, `code_logging_chance`, and `debugger_profiler_weight` at `0`. |
 | Cross-boundary Wasm linking | `mutators.WasmJsDrive.cross_link_weight` and `generators.WasmModule.seed_imports_from_exports_chance` (`0`) | Keeps baseline JS and default Wasm runs isolated. `presets/wasm.json` enables both. |
+
+## 15. Differential fuzzing (`redline selfdiff`)
+
+In this section, `OUT` is the `--out` directory of `redline selfdiff`.
+Do not use the output directory of a `redline fuzz` session, because `redline selfdiff` starts a new `OUT/events.jsonl`.
+`redline selfdiff` (`commands/selfdiff_command.cc`) runs as a separate process next to `redline fuzz`.
+It uses its own target processes and does not change the corpus or the loop of `redline fuzz`.
+`redline selfdiff` requires `--allow-natives-syntax` in the d8 flags.
+It counts a crash of the target in `crashed` and does not save the script.
+
+### 15.1 Corpus sweep and pure program mutation
+
+1. **Sweep.** `redline selfdiff` scans each `--corpus` directory for new or changed `.js` files.
+   `Fuzzer::SaveCorpusProgram` writes each corpus file through a temporary file and `std::rename`. `redline selfdiff` skips `.tmp` files and dotfiles.
+   For each queued file, a worker parses the source and runs `--sweep-trials` attempts that alternate Maglev and top-tier harnesses.
+   When an attempt inserts a harness, the worker adds the original source to a bounded ring of pure programs.
+2. **Mutation of pure programs.** With `--duration` above 0 and `--mutate-pure` enabled, idle workers pick a pure program from the ring.
+   Each worker applies light mutations (`Input`, `Operation`, `Expression`, `PropertyAccessor`, `Call`), inserts one harness, and executes the result.
+
+### 15.2 Purity filter and harness
+
+`InsertSelfDiffHarness` (`mutators/self_diff.h`) selects a named function that passes a static purity filter.
+This code is not a `Mutator`. No registry holds it, and `redline fuzz` does not use it.
+The filter accepts writes to local variables and to parameters only.
+It rejects `%` runtime functions, `this`, classes, and globals that read the time, the garbage collector or the tier.
+It also rejects a call that it cannot follow, and a `for` loop without a small limit. `for...in` and `for...of` loops pass without a limit.
+
+The harness goes after a call of the function at the top level of the script and copies the arguments of that call.
+A function without a loop and without such a call gets small literal arguments.
+The harness clones the arguments with `d8.serializer`, `structuredClone`, or its JavaScript clone function.
+It runs the function 2 times without optimization.
+It stops when cloning fails, when the 2 runs differ, or when optimized code is already active.
+Otherwise it warms up the function, requests Maglev or the top tier, and runs the function again.
+It compares the exception, the result and the arguments after the call as canonical text, with limits for the depth and the size (`selfdiff.*`).
+
+### 15.3 Sentinel lines, known differences and outputs
+
+- If a harness runs to its end, it writes one `__SELFDIFF_BAIL__` outcome line (`ok`, `throw`, `unopt`, `impure`, `clone`, `early_tier`) to fuzzout.
+- For a difference, the harness writes one `__SELFDIFF__` line with JSON to fuzzout, also for the tier `unopt`. It never stops the target.
+- `ScanSelfDiffOutput` counts `unopt` differences in `selfdiff_unopt_diff` and does not save them.
+- `VerifySelfDiffReport` checks that the harness block is intact and that its function passes the purity filter.
+- `IsKnownSelfDiff` filters out `exc` reports where `ref` or `opt` is a `RangeError` with a stack-limit or allocation-limit message from V8.
+  The matched messages are `Maximum call stack size exceeded`, `Array buffer allocation failed`, `could not allocate memory`, and `Unable to grow instance memory`.
+  A `RangeError` without a message is not known. `redline selfdiff` counts known differences in `selfdiff_known_diff` and does not save them.
+- `SelfDiffClaimer` decides whether to save each remaining report: at most 1 file per program, up to `selfdiff.max_saved` files and `selfdiff.max_saved_per_key` files per key.
+- `redline selfdiff` saves each claimed file to `OUT/selfdiff/diff_<hash>.js` with a `// redline selfdiff:` JSON header on line 1, and logs a `selfdiff` event.
+- The `stats` event records execution counts, parse errors (`invalid`), target crashes (`crashed`), sweep and mutation counts, `selfdiff_ok`, `selfdiff_bail_*`, `selfdiff_unopt_diff`, `selfdiff_rejected`, `selfdiff_known_diff` and `selfdiff_saved`.
+
+### 15.4 Checking reports (`tools/confirm_self_diff.py`)
+
+The purity filter cannot follow a getter, a conversion, an alias, or recursion through a method of a local object.
+Thus a saved file is a candidate, and `tools/confirm_self_diff.py` sorts out such reports.
+`tools/confirm_self_diff.py` runs each file again in plain `d8` processes, with the d8 flags of the target and with `--jitless`.
+It accepts a report as `CONFIRMED_DIFF` only when all optimized runs repeat the report and each `--jitless` run reaches the comparison (`ok`, `throw` or `unopt`).
+No `--jitless` run may give a report or an `impure` outcome.
+It writes one line for each report to `OUT/selfdiff/confirmed.jsonl` and can bisect optimization flags with `--bisect`.

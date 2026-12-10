@@ -3025,26 +3025,12 @@ i::Tagged<i::Object> ToObject(void* object) {
   return i::Tagged<i::Object>(reinterpret_cast<i::Address>(object));
 }
 
-// A v8::TryCatch must propagate (not swallow or clear) a termination exception
-// when there is an outer v8::TryCatch handler (next_ != nullptr) or when
-// execution is still nested inside an outer V8 API call (!CallDepthIsZero()).
-// It must also propagate termination when should_check_side_effects() is
-// active: v8::debug::SideEffectCheckScope may span multiple sequential
-// top-level V8 API calls where CallDepthIsZero() is true between calls, and the
-// side-effect termination exception must remain pending until
-// Debug::StopSideEffectCheckMode() converts it into an EvalError.
-bool MustPropagateTerminationException(i::Isolate* isolate) {
-  return !isolate->thread_local_top()->CallDepthIsZero() ||
-         isolate->should_check_side_effects();
-}
-
 }  // namespace
 
 v8::TryCatch::~TryCatch() {
   if (HasCaught()) {
-    if (rethrow() ||
-        (V8_UNLIKELY(HasTerminated()) &&
-         (next_ != nullptr || MustPropagateTerminationException(i_isolate_)))) {
+    if (rethrow() || (V8_UNLIKELY(HasTerminated()) &&
+                      i_isolate_->MustPropagateTerminationException(this))) {
       if (capture_message()) {
         // If an exception was caught and rethrow_ is indicated, the saved
         // message, script, and location need to be restored to Isolate TLS
@@ -3125,7 +3111,7 @@ v8::Local<v8::Message> v8::TryCatch::Message() const {
 void v8::TryCatch::Reset() {
   if (rethrow()) return;
   if (V8_UNLIKELY(i_isolate_->is_execution_terminating()) &&
-      MustPropagateTerminationException(i_isolate_)) {
+      i_isolate_->MustPropagateTerminationException(this)) {
     return;
   }
   i_isolate_->clear_internal_exception();
@@ -4358,6 +4344,19 @@ std::span<uint8_t> v8::BackingStore::ByteSpan() const {
   return {static_cast<uint8_t*>(Data()), ByteLength()};
 }
 
+std::optional<std::span<uint8_t>> v8::BackingStore::MutableByteSpan() const {
+  const auto* self = reinterpret_cast<const i::BackingStore*>(this);
+  if (self->is_immutable().value()) {
+    return std::nullopt;
+  }
+  const size_t byte_length = self->byte_length();
+  if (byte_length == 0) {
+    return std::span<uint8_t>{};
+  }
+  return std::span<uint8_t>{static_cast<uint8_t*>(self->buffer_start()),
+                            byte_length};
+}
+
 size_t v8::BackingStore::MaxByteLength() const {
   return reinterpret_cast<const i::BackingStore*>(this)->max_byte_length();
 }
@@ -4394,6 +4393,36 @@ std::shared_ptr<v8::BackingStore> v8::ArrayBufferBase::GetBackingStore() {
 
 void* v8::ArrayBufferBase::Data() const {
   return Utils::OpenDirectHandle(this)->backing_store();
+}
+
+std::span<const uint8_t> v8::ArrayBufferBase::ByteSpan() const {
+  i::DisallowGarbageCollection no_gc;
+  auto self = Utils::OpenDirectHandle(this);
+  if (self->was_detached()) {
+    return {};
+  }
+  const size_t byte_length = self->GetByteLength();
+  if (byte_length == 0) {
+    return {};
+  }
+  return {static_cast<const uint8_t*>(self->backing_store()), byte_length};
+}
+
+std::optional<std::span<uint8_t>> v8::ArrayBufferBase::MutableByteSpan() const {
+  i::DisallowGarbageCollection no_gc;
+  auto self = Utils::OpenDirectHandle(this);
+  if (self->is_immutable()) {
+    return std::nullopt;
+  }
+  if (self->was_detached()) {
+    return std::span<uint8_t>{};
+  }
+  const size_t byte_length = self->GetByteLength();
+  if (byte_length == 0) {
+    return std::span<uint8_t>{};
+  }
+  return std::span<uint8_t>{static_cast<uint8_t*>(self->backing_store()),
+                            byte_length};
 }
 
 bool v8::ArrayBufferBase::IsResizableByUserJavaScript() const {
@@ -7820,7 +7849,7 @@ bool v8::String::MakeExternal(Isolate* isolate,
     obj = i::direct_handle(i::Cast<i::ThinString>(*obj)->actual(), i_isolate);
   }
 
-  if (!obj->SupportsExternalization(Encoding::TWO_BYTE_ENCODING)) {
+  if (!obj->SupportsExternalization(i_isolate, Encoding::TWO_BYTE_ENCODING)) {
     return false;
   }
 
@@ -7848,7 +7877,7 @@ bool v8::String::MakeExternal(
     obj = i::direct_handle(i::Cast<i::ThinString>(*obj)->actual(), i_isolate);
   }
 
-  if (!obj->SupportsExternalization(Encoding::ONE_BYTE_ENCODING)) {
+  if (!obj->SupportsExternalization(i_isolate, Encoding::ONE_BYTE_ENCODING)) {
     return false;
   }
 
@@ -7864,7 +7893,7 @@ bool v8::String::MakeExternal(
 bool v8::String::CanMakeExternal(Encoding encoding) const {
   i::Tagged<i::String> obj = *Utils::OpenDirectHandle(this);
 
-  return obj->SupportsExternalization(encoding);
+  return obj->SupportsExternalization(i::Isolate::Current(), encoding);
 }
 
 bool v8::String::StringEquals(Local<String> that) const {

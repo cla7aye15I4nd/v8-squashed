@@ -6266,13 +6266,9 @@ TEST_F(HeapTest, Regress631969) {
     marking->AdvanceForTesting(kStepSize);
   }
 
-  {
-    StaticOneByteResource external_string("12345678901234");
-    String::MakeExternal(isolate, s3, &external_string);
-    InvokeMajorGC();
-    // This avoids the GC from trying to free stack allocated resources.
-    Cast<ExternalString>(s3)->ReleaseResourceForTesting(isolate);
-  }
+  CHECK(String::MakeExternal(isolate, s3,
+                             new StaticOneByteResource("12345678901234")));
+  InvokeMajorGC();
 }
 
 TEST_F(HeapTest, ContinuousRightTrimFixedArrayInBlackArea) {
@@ -7138,6 +7134,50 @@ TEST_F(TestWithPlatform, HeapLimit) {
   EXPECT_EQ(kExpectedHeapLimit, i_isolate->heap()->MaxOldGenerationSize());
   isolate->Dispose();
 }
+
+#ifdef V8_COMPRESS_POINTERS
+TEST_F(TestWithPlatformAndHeapInternals,
+       NearHeapLimitCallbackClampedAtAllocatorLimit) {
+  FLAG_VALUE_SCOPE(max_old_space_size, 0);
+  FLAG_VALUE_SCOPE(max_heap_size, 0);
+  v8::Isolate::CreateParams create_params;
+  std::unique_ptr<v8::ArrayBuffer::Allocator> allocator(
+      v8::ArrayBuffer::Allocator::NewDefaultAllocator());
+  create_params.array_buffer_allocator = allocator.get();
+  constexpr size_t kInitialLimit =
+      Heap::kAllocatorLimitOnMaxOldGenerationSize - 64 * MB;
+  create_params.constraints.set_max_old_generation_size_in_bytes(kInitialLimit);
+  v8::Isolate* isolate = v8::Isolate::New(create_params);
+  Isolate* i_isolate = reinterpret_cast<Isolate*>(isolate);
+  Heap* heap = i_isolate->heap();
+
+  int callback_invocations = 0;
+  auto callback = [](void* data, size_t, size_t) -> size_t {
+    ++(*static_cast<int*>(data));
+    return Heap::kAllocatorLimitOnMaxOldGenerationSize + 64 * MB;
+  };
+
+  {
+    v8::Isolate::Scope isolate_scope(isolate);
+    isolate->AddNearHeapLimitCallback(callback, &callback_invocations);
+    EXPECT_LT(heap->MaxOldGenerationSize(),
+              Heap::kAllocatorLimitOnMaxOldGenerationSize);
+
+    EXPECT_TRUE(InvokeNearHeapLimitCallback(heap));
+    EXPECT_EQ(1, callback_invocations);
+    EXPECT_EQ(Heap::kAllocatorLimitOnMaxOldGenerationSize,
+              heap->MaxOldGenerationSize());
+
+    EXPECT_FALSE(InvokeNearHeapLimitCallback(heap));
+    EXPECT_EQ(2, callback_invocations);
+    EXPECT_EQ(Heap::kAllocatorLimitOnMaxOldGenerationSize,
+              heap->MaxOldGenerationSize());
+
+    isolate->RemoveNearHeapLimitCallback(callback, 0);
+  }
+  isolate->Dispose();
+}
+#endif  // V8_COMPRESS_POINTERS
 
 TEST_F(HeapTest, NoCodeRangeInJitlessMode) {
   if (!v8_flags.jitless) return;

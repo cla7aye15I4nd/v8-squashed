@@ -122,7 +122,7 @@ class SlotAccessorForHeapObject {
     DCHECK(IsTrustedObject(*object_));
     Tagged<TrustedObject> host = TrustedCast<TrustedObject>(*object_);
     ProtectedPointerSlot dest = host->RawProtectedPointerField(offset_);
-    dest.store(value);
+    dest.Release_Store(value);
     WriteBarrier::ForProtectedPointer(host, dest, value, mode);
     return 1;
   }
@@ -935,7 +935,8 @@ Handle<HeapObject> Deserializer<IsolateT>::ReadObject(SnapshotSpace space) {
   raw_obj->set_map_after_allocation(isolate_, *map);
   MemsetTagged(raw_obj->RawField(kTaggedSize),
                Smi::uninitialized_deserialization_value(), size_in_tagged - 1);
-  DCHECK(raw_obj->CheckRequiredAlignment());
+  DCHECK(
+      raw_obj->CheckRequiredAlignment(isolate_->GetMainThreadIsolateUnsafe()));
 
   // Make sure BytecodeArrays have a valid age, so that the marker doesn't
   // break when making them older.
@@ -1013,7 +1014,8 @@ Handle<HeapObject> Deserializer<IsolateT>::ReadMetaMap(SnapshotSpace space) {
   raw_obj->set_map_after_allocation(isolate_, UncheckedCast<Map>(raw_obj));
   MemsetTagged(raw_obj->RawField(kTaggedSize),
                Smi::uninitialized_deserialization_value(), size_in_tagged - 1);
-  DCHECK(raw_obj->CheckRequiredAlignment());
+  DCHECK(
+      raw_obj->CheckRequiredAlignment(isolate_->GetMainThreadIsolateUnsafe()));
 
   Handle<HeapObject> obj = handle(raw_obj, isolate());
   back_refs_.push_back(obj);
