@@ -499,7 +499,9 @@ size_t Heap::Available() {
     total += it.Next()->Available();
   }
 
-  total += memory_allocator()->Available();
+  const size_t max_reserved = MaxReserved();
+  const size_t allocated = memory_allocator()->Size();
+  total += max_reserved < allocated ? 0 : max_reserved - allocated;
   return total;
 }
 
@@ -696,11 +698,8 @@ bool Heap::CanShortcutStringsDuringGC(GarbageCollector collector) const {
 
 void Heap::PrintShortHeapStatistics() {
   if (!v8_flags.trace_gc_verbose) return;
-  PrintIsolate(isolate_,
-               "Memory allocator,           used: %6zu KB"
-               ", available:  %7zu KB\n",
-               memory_allocator()->Size() / KB,
-               memory_allocator()->Available() / KB);
+  PrintIsolate(isolate_, "Memory allocator,           used: %6zu KB\n",
+               memory_allocator()->Size() / KB);
   PrintIsolate(isolate_,
                "Read-only space,            used: %6zu KB"
                ", available:  %7zu KB"
@@ -2039,8 +2038,10 @@ bool Heap::CollectionRequested() {
 }
 
 void Heap::RestoreHeapLimit(size_t heap_limit) {
-  // Do not set the limit lower than the live size + some slack.
-  size_t min_limit = SizeOfObjects() + SizeOfObjects() / 4;
+  // Do not set the limit lower than the live size + some slack or the
+  // configured minimum old generation size.
+  size_t min_limit = std::max(SizeOfObjects() + SizeOfObjects() / 4,
+                              limits()->min_old_generation_size());
   limits()->SetMaximumSize(std::min(limits()->max_old_generation_size(),
                                     std::max(heap_limit, min_limit)));
 }
@@ -4742,8 +4743,9 @@ void Heap::RecordStats(HeapStats* stats) {
   isolate_->global_handles()->RecordStats(stats);
   size_t memory_allocator_size = memory_allocator()->Size();
   stats->memory_allocator_size = ByteSize(memory_allocator_size);
-  stats->memory_allocator_capacity =
-      ByteSize(memory_allocator_size + memory_allocator()->Available());
+  stats->memory_allocator_capacity = ByteSize(0);
+  stats->max_old_generation_size =
+      ByteSize(limits()->max_old_generation_size());
   stats->isolate_count = isolate_->isolate_group()->GetIsolateCount();
   stats->native_context_count = NumberOfNativeContexts();
   stats->last_os_error = base::OS::GetLastError();
@@ -5419,9 +5421,9 @@ void Heap::SetUp(LocalHeap* main_thread_local_heap) {
   collection_barrier_.reset(new CollectionBarrier(this, this->task_runner_));
 
   // Set up memory allocator.
-  memory_allocator_.reset(new MemoryAllocator(
-      isolate_, code_page_allocator, trusted_page_allocator,
-      isolate_->isolate_group()->memory_pool(), MaxReserved()));
+  memory_allocator_.reset(
+      new MemoryAllocator(isolate_, code_page_allocator, trusted_page_allocator,
+                          isolate_->isolate_group()->memory_pool()));
 
   sweeper_.reset(new Sweeper(this));
 

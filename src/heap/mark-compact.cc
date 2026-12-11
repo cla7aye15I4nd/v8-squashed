@@ -430,6 +430,13 @@ class MainMarkingVisitor final
     MarkCompactCollector::RecordSlot<TSlot, kRecordYoung>(object, slot, target);
   }
 
+  template <typename TSlot, RecordYoungSlot kRecordYoung = RecordYoungSlot::kNo>
+  void RecordSlot(MemoryChunk* host_chunk, TSlot slot,
+                  Tagged<HeapObject> target) {
+    MarkCompactCollector::RecordSlot<TSlot, kRecordYoung>(host_chunk, slot,
+                                                          target);
+  }
+
   void RecordRelocSlot(Tagged<InstructionStream> host, RelocInfo* rinfo,
                        Tagged<HeapObject> target) {
     MarkCompactCollector::RecordRelocSlot(host, rinfo, target);
@@ -3528,6 +3535,14 @@ void MarkCompactCollector::ProcessOldCodeCandidates() {
   Isolate* const isolate = heap_->isolate();
   while (local_weak_objects()->code_flushing_candidates_local.Pop(
       &flushing_candidate)) {
+    // A discarded temporary SFI from BackgroundMergeTask may have been cleared
+    // via SharedFunctionInfo::ClearOnDiscard() after incremental/concurrent
+    // marking queued it as a flushing candidate.
+    if (flushing_candidate->HasBuiltinId()) [[unlikely]] {
+      DCHECK_EQ(flushing_candidate->builtin_id(), Builtin::kCompileLazy);
+      DCHECK(!flushing_candidate->HasFeedbackMetadata());
+      continue;
+    }
 #ifdef V8_ENABLE_SANDBOX
     // If the data is unpublished, it means another SFI sharing the same
     // BytecodeArray has already flushed it and unpublished the handle.

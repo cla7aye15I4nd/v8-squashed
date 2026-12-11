@@ -501,8 +501,6 @@ void MaglevGraphOptimizer::PostProcessGraph(Graph* graph) {
 
 BlockProcessResult MaglevGraphOptimizer::PreProcessBasicBlock(
     BasicBlock* block) {
-  // TODO(olivf): Support allocation folding across control flow.
-  reducer_.ClearCurrentAllocationBlock();
   reducer_.set_current_block(block);
   // Range analysis propagates these refinements to successor blocks.
   block_range_refinements_.clear();
@@ -535,14 +533,6 @@ void MaglevGraphOptimizer::PreProcessNode(Node* node,
 }
 
 void MaglevGraphOptimizer::PostProcessNode(Node* node) {
-  if (auto* allocation_block = node->TryCast<AllocationBlock>()) {
-    // This allocation is now the most recent young allocation, so it is the
-    // only block that subsequent allocations may be folded into.
-    reducer_.SetCurrentAllocationBlock(allocation_block);
-  } else if (node->properties().can_allocate() ||
-             node->properties().can_deopt() || node->properties().can_throw()) {
-    reducer_.ClearCurrentAllocationBlock();
-  }
 #ifdef DEBUG
   reducer_.SetCurrentProvenance(MaglevGraphLabeller::Provenance{});
   reducer_.SetNewNodePosition(BasicBlockPosition::End());
@@ -1631,10 +1621,14 @@ ProcessResult MaglevGraphOptimizer::VisitIdentity(
   return ProcessResult::kRemove;
 }
 
-ProcessResult MaglevGraphOptimizer::VisitAllocationBlock(
-    AllocationBlock* node, const ProcessingState& state) {
-  // TODO(b/424157317): Optimize.
-  return ProcessResult::kContinue;
+ProcessResult MaglevGraphOptimizer::VisitFoldedAllocation(
+    FoldedAllocation* node, const ProcessingState& state) {
+  UNREACHABLE();
+}
+
+ProcessResult MaglevGraphOptimizer::VisitSubAllocation(
+    SubAllocation* node, const ProcessingState& state) {
+  UNREACHABLE();
 }
 
 ProcessResult MaglevGraphOptimizer::VisitArgumentsElements(
@@ -1982,7 +1976,8 @@ ProcessResult MaglevGraphOptimizer::VisitConvertReceiver(
 
 ProcessResult MaglevGraphOptimizer::VisitConvertHoleToUndefined(
     ConvertHoleToUndefined* node, const ProcessingState& state) {
-  // TODO(b/424157317): Optimize.
+  REPLACE_AND_RETURN_IF_DONE(
+      reducer_.TryFoldConvertHoleToUndefined(node->ObjectInput().node()));
   return ProcessResult::kContinue;
 }
 
@@ -2052,8 +2047,8 @@ ProcessResult MaglevGraphOptimizer::VisitExtendPropertiesBackingStore(
   return ProcessResult::kContinue;
 }
 
-ProcessResult MaglevGraphOptimizer::VisitInlinedAllocation(
-    InlinedAllocation* node, const ProcessingState& state) {
+ProcessResult MaglevGraphOptimizer::VisitAllocation(
+    Allocation* node, const ProcessingState& state) {
   // TODO(b/424157317): Optimize.
   return ProcessResult::kContinue;
 }
@@ -2146,7 +2141,7 @@ ProcessResult MaglevGraphOptimizer::VisitLoadTaggedField(
   };
   if (node->offset() == offsetof(JSFunction, feedback_cell_)) {
     // TODO(victorgomes): Fold loads of immutable VirtualObject fields.
-    if (auto* alloc = node->input_node(0)->TryCast<InlinedAllocation>();
+    if (auto* alloc = node->input_node(0)->TryCast<Allocation>();
         alloc != nullptr &&
         alloc->object()->object_type() == vobj::ObjectType::kJSFunction) {
       return record_and_replace(
@@ -2160,12 +2155,12 @@ ProcessResult MaglevGraphOptimizer::VisitLoadTaggedField(
     }
   }
   if (node->offset() == offsetof(JSFunction, context_)) {
-    if (auto* alloc = node->input_node(0)->TryCast<InlinedAllocation>();
+    if (auto* alloc = node->input_node(0)->TryCast<Allocation>();
         alloc != nullptr &&
         alloc->object()->object_type() == vobj::ObjectType::kJSFunction) {
       ValueNode* ctx = alloc->object()->context();
       if (!ctx->Is<VirtualObject>()) {
-        if (auto* ctx_alloc = ctx->TryCast<InlinedAllocation>();
+        if (auto* ctx_alloc = ctx->TryCast<Allocation>();
             ctx_alloc == nullptr || !ctx_alloc->HasBeenAnalysed() ||
             !ctx_alloc->HasBeenElided()) {
           return record_and_replace(ctx);
@@ -2183,6 +2178,16 @@ ProcessResult MaglevGraphOptimizer::VisitLoadTaggedField(
     if (ValueNode* cached = known_node_aspects().TryFindLoadedProperty(
             node->ValueInput().node(), node->property_key(),
             node->constness())) {
+      if (!NodeTypeCanBe(node->type(), NodeType::kSmi) &&
+          NodeTypeCanBe(node->type(), NodeType::kHeapNumber) &&
+          NodeTypeCanBe(cached->GetStaticType(broker()), NodeType::kSmi)) {
+        // Tagging or retagging an untagged Smi-admitting value uses
+        // kCanonicalizeSmi, which can turn a Smi-ranged HeapNumber into a Smi
+        // after downstream uses omitted Smi checks.
+        // TODO(496266449): Remove once `kTagged` is split into `kTaggedSigned`
+        // and `kTaggedPointer` and Smi vs. HeapNumber is moved out of NodeType.
+        return ProcessResult::kContinue;
+      }
       return record_and_replace(cached);
     }
   }
@@ -3114,8 +3119,15 @@ ProcessResult MaglevGraphOptimizer::VisitToName(ToName* node,
 
 ProcessResult MaglevGraphOptimizer::VisitToNumberOrNumeric(
     ToNumberOrNumeric* node, const ProcessingState& state) {
-  // TODO(b/424157317): Optimize.
-  return ProcessResult::kContinue;
+  ValueNode* input = node->input_node(0);
+  switch (reducer_.CheckType(input, NodeType::kNumber)) {
+    case CheckTypeResult::kEmpty:
+      return AbortAndTruncate();
+    case CheckTypeResult::kTrue:
+      return ReplaceWith(input);
+    case CheckTypeResult::kFalse:
+      return ProcessResult::kContinue;
+  }
 }
 
 ProcessResult MaglevGraphOptimizer::VisitToObject(
@@ -3550,8 +3562,10 @@ ProcessResult MaglevGraphOptimizer::VisitFloat64RoundToFloat32(
 
 ProcessResult MaglevGraphOptimizer::VisitFloat64Round(
     Float64Round* node, const ProcessingState& state) {
-  if (auto cst = reducer_.TryGetFloat64Constant(node->input_node(0),
-                                                NodeType::kNumberOrOddball)) {
+  ValueNode* input = node->input_node(0);
+  if (input->Is<Float64Round>()) return ReplaceWith(input);
+  if (auto cst =
+          reducer_.TryGetFloat64Constant(input, NodeType::kNumberOrOddball)) {
     double value = cst.value().get_scalar();
     switch (node->kind()) {
       case Float64Round::Kind::kFloor:

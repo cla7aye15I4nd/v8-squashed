@@ -369,6 +369,40 @@ TEST_F(HeapTest, InitialOldGenerationAllocationLimit) {
   }
 }
 
+TEST_F(TestWithPlatform, RestoreHeapLimitRespectsMinOldSpaceSize) {
+  std::unique_ptr<v8::ArrayBuffer::Allocator> array_buffer_allocator(
+      v8::ArrayBuffer::Allocator::NewDefaultAllocator());
+
+  for (size_t restored_limit : {150u * MB, 50u * MB}) {
+    FlagScope<size_t> min_old_space(&v8_flags.min_old_space_size, 100);
+    FlagScope<size_t> max_old_space(&v8_flags.max_old_space_size, 0);
+    FlagScope<size_t> max_heap(&v8_flags.max_heap_size, 0);
+    v8::Isolate::CreateParams create_params;
+    create_params.array_buffer_allocator = array_buffer_allocator.get();
+    create_params.constraints.set_max_old_generation_size_in_bytes(256 * MB);
+    v8::Isolate* isolate = v8::Isolate::New(create_params);
+    {
+      v8::Isolate::Scope isolate_scope(isolate);
+      Isolate* i_isolate = reinterpret_cast<Isolate*>(isolate);
+      Heap* heap = i_isolate->heap();
+      PtrComprCageAccessScope ptr_compr_cage_access_scope(i_isolate);
+      auto callback = [](void*, size_t current_heap_limit, size_t) {
+        return current_heap_limit;
+      };
+      isolate->AddNearHeapLimitCallback(callback, nullptr);
+      isolate->RemoveNearHeapLimitCallback(callback, restored_limit);
+      const size_t expected_max = std::max<size_t>(restored_limit, 100u * MB);
+      EXPECT_EQ(expected_max, heap->limits()->max_old_generation_size());
+      EXPECT_EQ(HeapLimits::GlobalMemorySizeFromV8Size(expected_max),
+                heap->limits()->max_global_memory_size());
+      InvokeMajorGC(i_isolate);
+      EXPECT_EQ(100u * MB, heap->limits()->old_generation_allocation_limit());
+      EXPECT_EQ(200u * MB, heap->limits()->global_allocation_limit());
+    }
+    isolate->Dispose();
+  }
+}
+
 namespace {
 std::pair<size_t, size_t> HeapLimitsForPhysicalMemory(
     uint64_t physical_memory) {
@@ -1471,6 +1505,7 @@ TEST_F(HeapTest, ReportStatsAsCrashKeys) {
   stats.memory_allocator_capacity = ByteSize(next_value());
   stats.malloced_memory = ByteSize(next_value());
   stats.malloced_peak_memory = ByteSize(next_value());
+  stats.max_old_generation_size = ByteSize(next_value());
   stats.isolate_count = next_value();
   stats.native_context_count = next_value();
   stats.is_main_isolate = true;
@@ -1535,6 +1570,7 @@ TEST_F(HeapTest, ReportStatsAsCrashKeys) {
           {"v8-oom-memory-allocator-capacity", stats.memory_allocator_capacity},
           {"v8-oom-malloced-memory", stats.malloced_memory},
           {"v8-oom-malloced-peak-memory", stats.malloced_peak_memory},
+          {"v8-oom-max-old-generation-size", stats.max_old_generation_size},
       };
 
   for (const auto& [key, value] : expected_byte_size_fields) {
@@ -1616,7 +1652,7 @@ void FatalMemoryErrorCallbackForTest(const char* location,
                                      const OOMDetails& details) {
   CHECK_NOT_NULL(g_crash_key_store_for_oom);
   // Update this number when adding/removing crash keys.
-  CHECK_EQ(g_crash_key_store_for_oom->size(), 42u);
+  CHECK_EQ(g_crash_key_store_for_oom->size(), 43u);
   CHECK(g_crash_key_store_for_oom->HasKey("v8-oom-stack"));
   base::OS::PrintError("Reached end of test.\n");
   std::abort();

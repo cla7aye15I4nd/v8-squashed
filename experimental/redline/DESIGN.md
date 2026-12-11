@@ -227,8 +227,8 @@ A **generator** makes new statements for one insertion point. It declares what i
 Redline uses a generator only where the context allows it. Generated code uses only the variables that are visible and initialized at that point.
 Like Fuzzilli's `CodeGenMutator`, `CodeGen` also inserts into existing class bodies and object literals. At such a member slot, only the member generators `ClassMember` and `LiteralMember` run.
 
-**Facts about variables.** A variable has a coarse type guess (`JsType`). The `Builder` also keeps facts about variables (`BindingInfo`): the parameter types of a function or class constructor, and the property keys of a value.
-Generators record the facts for the variables that they declare. For variables of earlier mutations, the `Builder` derives them from the tree, for example from the arguments of the first call of a function.
+**Facts about variables.** A variable has a coarse type guess (`JsType`) and an `is_namespace` flag for module namespaces. The `Builder` also keeps facts about variables (`BindingInfo`): the parameter types of a function or class constructor, and the property keys of a value.
+Generators record the facts for the variables that they declare. For earlier variables, the `Builder` derives facts from the tree and keys them by declaration identifier so modules do not collide.
 A new function gets parameter types that enough visible variables have, as in Fuzzilli. Calls then pass values of these types, so that the function gets stable feedback.
 `JitOptimize` and `LazyDeopt` reuse at most two argument lists for the warm-up calls and the optimized call. `HotLoop` calls a function 100 times with the same arguments.
 `JitOptimize`, `JitBaseline` and `HotLoop` can also compile a method, a getter, a setter or a class constructor of a visible variable.
@@ -273,7 +273,7 @@ One link of the chain works like this:
    It makes from one change up to its own maximum, or exactly `stages.mutate.rounds` changes if that value is above 0.
 3. If the mutator finds nothing to do, the link costs no execution. Like Fuzzilli's `MutationEngine`, the worker then picks a mutator again for the same link, at most 3 times (`noop_retries`).
    Otherwise, the worker prints the tree and runs the source.
-4. After a runtime exception, exception salvage (`engine/salvage.h`) can wrap the throwing statement in `try/catch` and run a copy once (`salvage.*`).
+4. After a runtime exception, exception salvage (`engine/salvage.h`) can wrap the throwing statement in `try/catch` and run a copy once (`salvage.*`, default `salvage.chance` 1, set to 0 by built-in presets).
    A salvaged pass or crash replaces the failed mutant.
    If the failed run found no new edges and the throw is directly in the last top-level statement, no wrap can run more code. Then the worker does not run the copy (`salvage_skipped_tail`).
 
@@ -295,6 +295,8 @@ They insert probes, and the worker runs the instrumented program once with a hel
 The timeout is `explore.timeout_factor` times the target timeout (default 4, set to 1 by built-in presets).
 The helper writes its findings to the fuzzout channel. The mutator turns the findings into ordinary code and removes the probes.
 `Explore` examines a variable and does an action that fits its value. `Probing` installs properties that the program asks an object for but the object does not have.
+`Explore` passes a strict-mode flag so frozen objects and namespaces avoid invalid strict writes while sealed objects keep writable stores.
+`Explore` skips `import defer` namespaces at their import declaration by default (`mutators.Explore.defer_namespace_chance`). `Probing` skips all module namespaces because `Object.setPrototypeOf` throws on them.
 As in Fuzzilli, the probes of `Explore` and `Probing` go right after the definitions of some variables. A cap and a lower cap in loop bodies limit their number.
 There are no probes in a function that the program gives to `new Worker(...)`, because the helper does not exist in the worker.
 `Fixup` removes the `try/catch` guards of exception salvage whose handler does not run. A body that declares `let`, `const`, `class` or a function stays in a block.
@@ -310,8 +312,10 @@ Where the model knows the signature of a discovered callable, `DiscoveredApi` us
 The deny list of the script also removes members that end the process, for example `d8.terminateNow`.
 
 **Members.** Classes, object literals and property accesses draw member names from small shared pools (`generators/members.cc`).
-The Builder also knows the keys of a value: the keys of its object literal, the members of its class and the stores `x.p = v` (`core/known_keys.cc`).
+The Builder also knows the keys of a value (`core/known_keys.cc`). These keys come from object literals, classes, intra-bundle module and JSON exports, and `x.p = v` stores on non-namespace bindings.
+An epoch-cached `ModuleIndex` stores bundle paths, export tables, and memoized import resolutions under the `codegen.known_keys.*` depth and JSON size caps.
 `Property()` and `MethodCall()` use these keys, so that many accesses find a real member.
+`CodeGen::TypedReceiver()` and typed `PropertyLoad` cover module namespaces. Strict mutating generators redirect away from namespaces while keeping a try-guarded tail (`codegen.namespace.mutation_tail_chance`).
 `PrivateAccess` and `SuperAccess` use the private names of the enclosing classes and the home object of the enclosing method.
 
 **Strategies.** `weighted` is the default: one weighted random draw among the eligible components.
@@ -427,7 +431,7 @@ d8 sets the feature of each hash in the last region of the bitmap.
 Redline uses these features in the same way with one bit per edge and with counters.
 The `cov` percentage does not count them, and the status line shows them apart (`opt`).
 They weigh in the rarity strategy (`--optimized-weight`, `corpus/feature_weights.h`).
-They do not make a candidate unless `--focus-optimized` is true, and the minimizer does not keep them.
+They do not make a candidate by default, and the minimizer does not keep them.
 With `coverage.opt_admit_workers_fraction` (`--opt-admit-workers-fraction`) above 0, that share of the workers (rounded up) also keeps a program for new optimized code features alone.
 The other workers only weigh these features. The default is 0, because a corpus that admits them on all workers grows fast.
 
@@ -451,8 +455,8 @@ The targets file also has a focus: the code of the directories of the changed fi
 An edge is in the focus if one of its frames is in such a directory, or if its function has such an edge.
 With a focus, Redline keeps a new program only if it has a new feature in the focus.
 With `coverage.drop_unfocused: false`, Redline also keeps a program whose new features are all outside the focus. The focus then only lowers their weight.
-These features are the focus edges, the target edges and their buckets (plus the optimized code features when `--focus-optimized` is true).
-Without a focus, `--focus-optimized=false` (the default) still excludes non-target optimized code features from corpus admission.
+These features are the focus edges, the target edges and their buckets.
+Without a focus, non-target optimized code features still stay outside corpus admission.
 The other new features of the program stay claimed, but they do not make a candidate.
 Thus the corpus grows only with programs that do new things in the changed component, and the minimizer works only for them.
 The focus factor is 1 in the focus and `unfocused` (default 0.1) outside it.
@@ -718,7 +722,7 @@ The loader ignores unknown top-level keys, and unknown keys in some blocks, for 
 A preset can add d8 flags for its area (`d8_extra_args`) and change the weights of generators and mutators.
 It can also give each new target process random extra d8 flags (`randomize_d8_flags`, section 5.4).
 Each preset selects `rarity`, `rarity-partner` and `adaptive`. Without a preset, the defaults are `uniform`, `uniform-partner` and `weighted`.
-Each built-in preset sets `prelude.on_demand` to 1 and `explore.timeout_factor` to 1.
+Each built-in preset sets `prelude.on_demand` to 1, `explore.timeout_factor` to 1 and `salvage.chance` to 0.
 
 | Preset | d8 flags added | Higher weights |
 |---|---|---|
