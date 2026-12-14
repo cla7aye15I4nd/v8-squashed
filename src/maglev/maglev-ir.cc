@@ -811,38 +811,31 @@ Range GetStaticRangeFor(const NodeT* node) {
 }  // namespace
 
 NodeType ValueNode::GetStaticType(compiler::JSHeapBroker* broker) {
-  switch (properties().value_representation()) {
+  ValueRepresentation repr = properties().value_representation();
+  switch (repr) {
     case ValueRepresentation::kInt32:
     case ValueRepresentation::kUint32:
     case ValueRepresentation::kFloat64:
     case ValueRepresentation::kIntPtr:
-      return NodeType::kNumber;
-    case ValueRepresentation::kHoleyFloat64:
-      switch (opcode()) {
-        case Opcode::kHoleyFloat64Constant:
-          return Cast<HoleyFloat64Constant>()
-                         ->value()
-                         .is_undefined_or_hole_nan()
-                     ? NodeType::kUndefined
-                     : NodeType::kNumber;
-        case Opcode::kChangeInt32ToHoleyFloat64:
-        case Opcode::kChangeUint32ToHoleyFloat64:
-        case Opcode::kChangeFloat64ToHoleyFloat64:
-          return NodeType::kNumber;
-        case Opcode::kPhi: {
-          // Do not read Phi::type_ for HoleyFloat64 phis: type_ was computed
-          // while tagged and may exclude kSmi even though re-tagging can
-          // canonicalize to Smi.
-          Phi* phi = Cast<Phi>();
-          if (phi->is_unwrappable_single_input()) {
-            return IntersectType(NodeType::kNumberOrOddball,
-                                 phi->input_node(0)->GetStaticType(broker));
-          }
-          return NodeType::kNumberOrOddball;
+    case ValueRepresentation::kHoleyFloat64: {
+      NodeType type = NodeType::kNumber;
+      if (repr == ValueRepresentation::kHoleyFloat64) {
+        if (const HoleyFloat64Constant* cst = TryCast<HoleyFloat64Constant>()) {
+          return cst->value().is_undefined_or_hole_nan() ? NodeType::kUndefined
+                                                         : NodeType::kNumber;
         }
-        default:
-          return NodeType::kNumberOrOddball;
+        type = NodeType::kNumberOrOddball;
       }
+      if (is_conversion()) {
+        ValueNode* input = input_node(0)->UnwrapAliases();
+        if (!input->is_tagged()) {
+          return IntersectType(type, input->GetStaticType(broker));
+        }
+      } else if (IsAlias()) {
+        return IntersectType(type, UnwrapAliases()->GetStaticType(broker));
+      }
+      return type;
+    }
     case ValueRepresentation::kTagged:
       break;
     case ValueRepresentation::kNone:
@@ -935,17 +928,10 @@ Tribool ValueNode::IsHole(RootIndex hole_index) const {
     return UnwrapAliases()->IsHole(hole_index);
   }
   if (const Phi* phi = TryCast<Phi>()) {
-    if (!phi->is_loop_phi() && !phi->is_exception_phi()) {
-      bool can_be_the_hole = false;
-      for (ConstInput input : phi->inputs()) {
-        if (input.node()->IsHole(hole_index) != Tribool::kFalse) {
-          can_be_the_hole = true;
-          break;
-        }
-      }
-      if (!can_be_the_hole) {
-        return Tribool::kFalse;
-      }
+    // Holes are tagged and have NodeType::kOtherHeapObject.
+    if (!phi->is_tagged() ||
+        !NodeTypeCanBe(phi->type(), NodeType::kOtherHeapObject)) {
+      return Tribool::kFalse;
     }
   }
   return Tribool::kMaybe;

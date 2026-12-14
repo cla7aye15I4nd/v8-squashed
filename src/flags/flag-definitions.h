@@ -891,6 +891,11 @@ DEFINE_INT(function_context_cells_max_size, 2,
            "Max number of context slots allowed in a function context with "
            "context cells")
 
+DEFINE_BOOL(single_assignment_var_is_initializer, true,
+            "treat the only plain assignment to a 'var' without initializer "
+            "like an initializer if it is in the declaring function and not "
+            "in a loop")
+
 DEFINE_BOOL(empty_context_extension_dep, true,
             "Use compilation dependency to avoid dynamic checks for "
             "non-empty context extensions")
@@ -2373,9 +2378,9 @@ DEFINE_BOOL(wasm_jitless_if_available_for_testing, false,
             "the 'v8_enable_drumbrake' flag is set.")
 DEFINE_IMPLICATION(wasm_jitless_if_available_for_testing, wasm_jitless)
 
-DEFINE_BOOL_READONLY(drumbrake_exnref, false,
-                     "enable new exception-handling support in the Wasm "
-                     "interpreter")
+DEFINE_EXPERIMENTAL_FEATURE(
+    drumbrake_exnref,
+    "enable new exception-handling support in the Wasm interpreter")
 
 // Disabled: pinned read-only so the compact bytecode encoding can never be
 // enabled, even via --drumbrake-compact-bytecode on the command line.
@@ -2933,6 +2938,8 @@ DEFINE_BOOL(trap_on_abort, false, "trap instead of calling abort for debugging")
 DEFINE_BOOL(slow_debug_code, V8_ENABLE_SLOW_DEBUG_CODE_BY_DEFAULT_BOOL,
             "generate slow extra code (assertions) for debugging")
 DEFINE_NEG_NEG_IMPLICATION(debug_code, slow_debug_code)
+// Avoid zapping top bits of Smis, which breaks zero-segment crash filtering.
+DEFINE_NEG_IMPLICATION(hole_fuzzing, slow_debug_code)
 #else
 DEFINE_BOOL_READONLY(debug_code, false, "")
 DEFINE_BOOL_READONLY(trap_on_abort, true, "")
@@ -3674,8 +3681,8 @@ DEFINE_BOOL(
     "Enable hole fuzzing mode (Linux only; implies --fuzzing), for finding "
     "memory corruption primitives with a leaked hole (see %LeakHole), where "
     "the engine is already in a weird state. DCHECK failures are ignored; "
-    "CHECK failures, traps, and accesses to unmapped hole payloads become "
-    "non-zero exits instead of crashes.")
+    "CHECK failures, traps, accesses to unmapped hole payloads, and "
+    "zero-segment accesses become non-zero exits instead of crashes.")
 DEFINE_IMPLICATION(hole_fuzzing, unmap_holes)
 
 //
@@ -3812,6 +3819,11 @@ DEFINE_BOOL(cet_compatible, true, "Generate Intel CET compatible code")
 #else
 DEFINE_BOOL_READONLY(cet_compatible, false,
                      "Generate Intel CET compatible code")
+#endif  // V8_ENABLE_CET_SHADOW_STACK
+DEFINE_BOOL(force_cet_shadow_stack, false,
+            "fail if Intel CET shadow stack support is not available")
+#ifdef V8_ENABLE_CET_SHADOW_STACK
+DEFINE_IMPLICATION(force_cet_shadow_stack, cet_compatible)
 #endif  // V8_ENABLE_CET_SHADOW_STACK
 
 // mksnapshot.cc
@@ -4354,6 +4366,7 @@ DISALLOW_UNSAFE_FLAG(abort_on_bad_builtin_profile_data)
 DISALLOW_UNSAFE_FLAG(abort_on_uncaught_exception)
 DISALLOW_UNSAFE_FLAG(abort_on_far_code_range)
 DISALLOW_UNSAFE_FLAG(force_memory_protection_keys)
+DISALLOW_UNSAFE_FLAG(force_cet_shadow_stack)
 DISALLOW_UNSAFE_FLAG(expose_trigger_failure)
 DISALLOW_UNSAFE_FLAG(redirect_code_traces)
 #if V8_ENABLE_WEBASSEMBLY

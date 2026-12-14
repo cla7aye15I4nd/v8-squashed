@@ -1205,6 +1205,17 @@ class Heap final {
   // Registers an external string.
   inline void RegisterExternalString(Tagged<String> string);
 
+  // Accounts the payload of an external string's resource.
+  void IncrementExternalStringBytes(size_t bytes) {
+    external_string_bytes_ += bytes;
+  }
+
+  // Unaccounts the payload of an external string's resource.
+  void DecrementExternalStringBytes(size_t bytes) {
+    DCHECK_GE(external_string_bytes_, bytes);
+    external_string_bytes_ -= bytes;
+  }
+
   // ===========================================================================
   // Methods checking/returning the space of a given object/address. ===========
   // ===========================================================================
@@ -1288,8 +1299,6 @@ class Heap final {
   // GC statistics. ============================================================
   // ===========================================================================
 
-  // Returns the maximum amount of memory reserved for the heap.
-  V8_EXPORT_PRIVATE size_t MaxReserved() const;
   size_t MaxSemiSpaceSize() { return max_semi_space_size_; }
   size_t InitialSemiSpaceSize() { return initial_semispace_size_; }
   V8_EXPORT_PRIVATE size_t MaxOldGenerationSize();
@@ -1469,7 +1478,7 @@ class Heap final {
   V8_EXPORT_PRIVATE size_t OldGenerationAllocationLimitForTesting() const;
   V8_EXPORT_PRIVATE size_t GlobalAllocationLimitForTesting() const;
 
-  V8_EXPORT_PRIVATE size_t GetExternalStrinBytesForTesting() const;
+  V8_EXPORT_PRIVATE uint64_t GetExternalStringBytesForTesting() const;
 
   // We allow incremental marking to overshoot the V8 and global allocation
   // limit for performance reasons. If the overshoot is too large then we are
@@ -1724,14 +1733,11 @@ class Heap final {
     void UpdateReferences(
         Heap::ExternalStringTableUpdaterCallback updater_func);
 
-    size_t GetBytes() const { return bytes_; }
-
    private:
     void Verify();
 
     Heap* const heap_;
 
-    size_t bytes_{0};
     std::vector<TaggedBase> old_strings_;
     // Used to protect access with --shared-string-table.
     base::Mutex mutex_;
@@ -2322,6 +2328,8 @@ class Heap final {
       GarbageCollector::SCAVENGER;
 
   ExternalStringTable external_string_table_;
+  // Total payload size of all external string resources.
+  uint64_t external_string_bytes_ = 0;
 
   const AllocationType allocation_type_for_in_place_internalizable_strings_;
 

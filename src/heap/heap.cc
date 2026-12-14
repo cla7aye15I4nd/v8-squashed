@@ -328,13 +328,6 @@ namespace {
 constexpr size_t kNumOfSemiSpaces = 2;
 }  // namespace
 
-size_t Heap::MaxReserved() const {
-  const size_t kMaxNewLargeObjectSpaceSize = max_semi_space_size_;
-  return static_cast<size_t>(kNumOfSemiSpaces * max_semi_space_size_ +
-                             kMaxNewLargeObjectSpaceSize +
-                             limits()->max_old_generation_size());
-}
-
 // static
 size_t Heap::YoungGenerationSizeFromPhysicalMemory(uint64_t physical_memory) {
   // `physical_memory / kPhysicalMemoryToOldGenerationRatio` is not the actual
@@ -499,20 +492,15 @@ size_t Heap::Available() {
     total += it.Next()->Available();
   }
 
-  const size_t max_reserved = MaxReserved();
+  const size_t max_size = limits()->max_old_generation_size();
   const size_t allocated = memory_allocator()->Size();
-  total += max_reserved < allocated ? 0 : max_reserved - allocated;
+  total += max_size < allocated ? 0 : max_size - allocated;
   return total;
 }
 
 bool Heap::CanExpandOldGeneration(size_t size) const {
   if (force_oom_ || force_gc_on_next_allocation_) return false;
-  if (OldGenerationCapacity() + size > limits()->max_old_generation_size()) {
-    return false;
-  }
-  // Stay below `MaxReserved()` such that it is more likely that committing the
-  // second semi space at the beginning of a GC succeeds.
-  return memory_allocator()->Size() + size <= MaxReserved();
+  return OldGenerationCapacity() + size <= limits()->max_old_generation_size();
 }
 
 bool Heap::IsOldGenerationExpansionAllowed(
@@ -6521,13 +6509,12 @@ void Heap::UpdateTotalGCTime(base::TimeDelta duration) {
   total_gc_time_ms_ += duration;
 }
 
-size_t Heap::GetExternalStrinBytesForTesting() const {
-  return external_string_table_.GetBytes();
+uint64_t Heap::GetExternalStringBytesForTesting() const {
+  return external_string_bytes_;
 }
 
 void Heap::ExternalStringTable::CleanUp() {
   size_t last = 0;
-  size_t bytes = 0;
   for (size_t i = 0; i < old_strings_.size(); ++i) {
     Tagged<Object> o = old_strings_[i];
     if (IsTheHole(o)) {
@@ -6539,10 +6526,8 @@ void Heap::ExternalStringTable::CleanUp() {
     DCHECK(IsExternalString(o));
     DCHECK(!HeapLayout::InYoungGeneration(o));
     old_strings_[last++] = o;
-    bytes += Cast<ExternalString>(o)->ExternalPayloadSize();
   }
   old_strings_.resize(last);
-  bytes_ = bytes;
   if (v8_flags.verify_heap) {
     Verify();
   }
@@ -6686,7 +6671,7 @@ uint64_t Heap::UpdateExternalMemory(int64_t delta) {
 }
 
 uint64_t Heap::backing_store_bytes() const {
-  return external_string_table_.GetBytes() + array_buffer_sweeper_->GetBytes();
+  return external_string_bytes_ + array_buffer_sweeper_->GetBytes();
 }
 
 StrongRootsEntry* Heap::RegisterStrongRoots(const char* label,

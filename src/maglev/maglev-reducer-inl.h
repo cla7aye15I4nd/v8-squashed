@@ -1509,9 +1509,14 @@ ReduceResult MaglevReducer<BaseT>::GetTaggedValue(
     if (as_float64_constant->is_nan()) {
       return graph()->GetRootConstant(RootIndex::kNanValue);
     }
+    if (IsSmiDouble(as_float64_constant->get_scalar())) {
+      return graph()->GetSmiConstant(
+          FastD2I(as_float64_constant->get_scalar()));
+    }
     if (as_float64_constant->get_scalar() == static_cast<double>(kMaxUInt32)) {
       return graph()->GetRootConstant(RootIndex::kMaxUInt32);
     }
+    DCHECK(!IsSmiDouble(as_float64_constant->get_scalar()));
     return graph()->GetHeapNumberConstant(as_float64_constant->get_scalar());
   }
 
@@ -1760,7 +1765,14 @@ std::optional<int32_t> MaglevReducer<BaseT>::TryGetInt32Constant(
       double double_value =
           value->Cast<Float64Constant>()->value().get_scalar();
       if (!IsInt32Double(double_value)) return {};
-      return FastD2I(value->Cast<Float64Constant>()->value().get_scalar());
+      return FastD2I(double_value);
+    }
+    case Opcode::kHoleyFloat64Constant: {
+      Float64 float64_value = value->Cast<HoleyFloat64Constant>()->value();
+      if (float64_value.is_undefined_or_hole_nan()) return {};
+      double double_value = float64_value.get_scalar();
+      if (!IsInt32Double(double_value)) return {};
+      return FastD2I(double_value);
     }
     default:
       break;
@@ -1795,7 +1807,14 @@ std::optional<uint32_t> MaglevReducer<BaseT>::TryGetUint32Constant(
       double double_value =
           value->Cast<Float64Constant>()->value().get_scalar();
       if (!IsUint32Double(double_value)) return {};
-      return FastD2UI(value->Cast<Float64Constant>()->value().get_scalar());
+      return FastD2UI(double_value);
+    }
+    case Opcode::kHoleyFloat64Constant: {
+      Float64 float64_value = value->Cast<HoleyFloat64Constant>()->value();
+      if (float64_value.is_undefined_or_hole_nan()) return {};
+      double double_value = float64_value.get_scalar();
+      if (!IsUint32Double(double_value)) return {};
+      return FastD2UI(double_value);
     }
     default:
       break;
@@ -1829,10 +1848,6 @@ ReduceResult MaglevReducer<BaseT>::GetTruncatedInt32ForToNumber(
   ValueRepresentation representation =
       value->properties().value_representation();
   if (representation == ValueRepresentation::kInt32) return value;
-  if (representation == ValueRepresentation::kUint32) {
-    // This node is cheap (no code gen, just a bitcast), so don't cache it.
-    return AddNewNodeNoInputConversion<BitcastUint32ToInt32>({value});
-  }
 
   // Process constants first to avoid allocating NodeInfo for them.
   switch (value->opcode()) {
@@ -1854,6 +1869,12 @@ ReduceResult MaglevReducer<BaseT>::GetTruncatedInt32ForToNumber(
       DCHECK(Smi::IsValid(truncated_value));
       return GetInt32Constant(truncated_value);
     }
+    case Opcode::kUint32Constant:
+      return GetInt32Constant(
+          static_cast<int32_t>(value->Cast<Uint32Constant>()->value()));
+    case Opcode::kIntPtrConstant:
+      return GetInt32Constant(DoubleToInt32(
+          static_cast<double>(value->Cast<IntPtrConstant>()->value())));
     case Opcode::kFloat64Constant: {
       int32_t truncated_value =
           DoubleToInt32(value->Cast<Float64Constant>()->value().get_scalar());
@@ -1864,6 +1885,11 @@ ReduceResult MaglevReducer<BaseT>::GetTruncatedInt32ForToNumber(
     // it's not necessary, the appropriate checking conversion nodes will deopt.
     default:
       break;
+  }
+
+  if (representation == ValueRepresentation::kUint32) {
+    // This node is cheap (no code gen, just a bitcast), so don't cache it.
+    return AddNewNodeNoInputConversion<BitcastUint32ToInt32>({value});
   }
 
   NodeInfo* node_info = GetOrCreateInfoFor(value);
@@ -5637,8 +5663,10 @@ MaybeReduceResult MaglevReducer<BaseT>::TryReduceMathClz32(
   if (arg_repr == ValueRepresentation::kInt32 ||
       arg_repr == ValueRepresentation::kUint32 ||
       arg_repr == ValueRepresentation::kIntPtr) {
+    GET_VALUE_OR_ABORT(arg,
+                       GetTruncatedInt32ForToNumber(arg, NodeType::kNumber));
     RETURN_IF_DONE(TryFoldInt32CountLeadingZeros(arg));
-    return AddNewNode<Int32CountLeadingZeros>({arg});
+    return AddNewNodeNoInputConversion<Int32CountLeadingZeros>({arg});
   }
   if (arg_repr == ValueRepresentation::kFloat64 ||
       arg_repr == ValueRepresentation::kHoleyFloat64) {
@@ -7409,6 +7437,11 @@ MaglevReducer<BaseT>::TryGetKnownNonNegativeSmiRegExpLastIndex(
   ValueNode* val;
   GET_VALUE_OR_BAIL(
       val, TryReuseKnownPropertyLoad(regexp, broker()->lastIndex_string()));
+  // Only reuse values guaranteed Smi-canonicalized in memory (see
+  // BuildCheckRegExpLastIndex and TODO(496266449) below).
+  if (val->is_tagged() && !val->Is<SmiConstant>()) {
+    return {};
+  }
   NodeType type = GetType(val);
   if (IsEmptyNodeType(type)) {
     return BuildAbort(AbortReason::kUnreachable);
@@ -7428,15 +7461,23 @@ ReduceResult MaglevReducer<BaseT>::BuildCheckRegExpLastIndex(
   ValueNode* last_index;
   MaybeReduceResult known_last_index =
       TryReuseKnownPropertyLoad(regexp, broker()->lastIndex_string());
-  if (known_last_index.IsDone()) {
-    DCHECK(known_last_index.IsDoneWithValue());
+  // Fast RegExp builtins re-read `lastIndex` from memory and require the field
+  // itself to hold a Smi, whereas a tagged SSA value (e.g. a Phi later untagged
+  // with kCanonicalizeSmi) can pass a numeric Smi check while memory holds a
+  // non-canonical HeapNumber(0.0). Only reuse cached values guaranteed to have
+  // been stored Smi-canonicalized.
+  // TODO(496266449): Revisit once `kTagged` is split into `kTaggedSigned` and
+  // `kTaggedPointer`.
+  if (known_last_index.IsDoneWithValue() &&
+      (!known_last_index.value()->is_tagged() ||
+       known_last_index.value()->Is<SmiConstant>())) {
     last_index = known_last_index.value();
   } else {
+    // Omit `lastIndex` as the load's PropertyKey so MaglevGraphOptimizer cannot
+    // forward this load back to a tagged Phi before loop peeling / Phi
+    // untagging.
     GET_VALUE_OR_ABORT(
-        last_index,
-        BuildLoadTaggedField(regexp, JSRegExp::kLastIndexOffset,
-                             NodeType::kUnknown, PropertyConstness::kMutable,
-                             broker()->lastIndex_string()));
+        last_index, BuildLoadTaggedField(regexp, JSRegExp::kLastIndexOffset));
     RecordKnownProperty(regexp, broker()->lastIndex_string(), last_index,
                         PropertyConstness::kMutable,
                         compiler::AccessMode::kLoad);
