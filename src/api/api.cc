@@ -5178,8 +5178,9 @@ MaybeLocal<String> v8::Object::ObjectProtoToString(Local<Context> context) {
                                      RCCId::kAPI_Object_ObjectProtoToString};
   i::Isolate* i_isolate = api_scope.i_isolate();
   auto self = Utils::OpenDirectHandle(this);
+  i::DirectHandle<i::Object> args[] = {self};
   return api_scope.EscapeMaybe(i::Cast<i::String>(i::Execution::CallBuiltin(
-      i_isolate, i_isolate->object_to_string(), self, {})));
+      i_isolate, i::Builtin::kObjectToString, base::VectorOf(args))));
 }
 
 Local<String> v8::Object::GetConstructorName() {
@@ -8967,20 +8968,11 @@ MaybeLocal<Promise> Promise::Catch(Local<Context> context,
   // Do not call the built-in Promise.prototype.catch!
   // v8::Promise should not call out to a monkeypatched Promise.prototype.then
   // as the implementation of Promise.prototype.catch does.
-#ifdef V8_HAS_JS_BUILTIN_ENTRY
   i::DirectHandle<i::Object> args[] = {
       self, i_isolate->factory()->undefined_value(),
       Utils::OpenDirectHandle(*handler), return_promise};
   auto result = Utils::ToMaybeLocal(i::Execution::CallBuiltin(
       i_isolate, i::Builtin::kPerformPromiseThen, base::VectorOf(args)));
-#else
-  i::DirectHandle<i::Object> args[] = {i_isolate->factory()->undefined_value(),
-                                       Utils::OpenDirectHandle(*handler),
-                                       return_promise};
-  auto result = Utils::ToMaybeLocal(
-      i::Execution::CallBuiltin(i_isolate, i_isolate->perform_promise_then(),
-                                self, base::VectorOf(args)));
-#endif  // V8_HAS_JS_BUILTIN_ENTRY
   if (result.IsEmpty()) return {};
   return api_scope.Escape(Utils::ToLocal(return_promise));
 }
@@ -8995,20 +8987,11 @@ MaybeLocal<Promise> Promise::Then(Local<Context> context,
   // Do not call the built-in Promise.prototype.then!
   // v8::Promise should not trigger species lookup on a monkeypatched Promise
   // as the implementation of Promise.prototype.then does.
-#ifdef V8_HAS_JS_BUILTIN_ENTRY
   i::DirectHandle<i::Object> args[] = {self, Utils::OpenDirectHandle(*handler),
                                        i_isolate->factory()->undefined_value(),
                                        return_promise};
   auto result = Utils::ToMaybeLocal(i::Execution::CallBuiltin(
       i_isolate, i::Builtin::kPerformPromiseThen, base::VectorOf(args)));
-#else
-  i::DirectHandle<i::Object> args[] = {Utils::OpenDirectHandle(*handler),
-                                       i_isolate->factory()->undefined_value(),
-                                       return_promise};
-  auto result = Utils::ToMaybeLocal(
-      i::Execution::CallBuiltin(i_isolate, i_isolate->perform_promise_then(),
-                                self, base::VectorOf(args)));
-#endif  // V8_HAS_JS_BUILTIN_ENTRY
   if (result.IsEmpty()) return {};
   return api_scope.Escape(Utils::ToLocal(return_promise));
 }
@@ -9024,20 +9007,11 @@ MaybeLocal<Promise> Promise::Then(Local<Context> context,
   // Do not call the built-in Promise.prototype.then!
   // v8::Promise should not trigger species lookup on a monkeypatched Promise
   // as the implementation of Promise.prototype.then does.
-#ifdef V8_HAS_JS_BUILTIN_ENTRY
   i::DirectHandle<i::Object> args[] = {
       self, Utils::OpenDirectHandle(*on_fulfilled),
       Utils::OpenDirectHandle(*on_rejected), return_promise};
   auto result = Utils::ToMaybeLocal(i::Execution::CallBuiltin(
       i_isolate, i::Builtin::kPerformPromiseThen, base::VectorOf(args)));
-#else
-  i::DirectHandle<i::Object> args[] = {Utils::OpenDirectHandle(*on_fulfilled),
-                                       Utils::OpenDirectHandle(*on_rejected),
-                                       return_promise};
-  auto result = Utils::ToMaybeLocal(
-      i::Execution::CallBuiltin(i_isolate, i_isolate->perform_promise_then(),
-                                self, base::VectorOf(args)));
-#endif  // V8_HAS_JS_BUILTIN_ENTRY
   if (result.IsEmpty()) return {};
   return api_scope.Escape(Utils::ToLocal(return_promise));
 }
@@ -9223,6 +9197,38 @@ MaybeLocal<WasmModuleObject> WasmModuleObject::Compile(
   return Utils::ToLocal(module_object);
 #else
   Utils::ApiCheck(false, "WasmModuleObject::Compile",
+                  "WebAssembly support is not enabled");
+  UNREACHABLE();
+#endif  // V8_ENABLE_WEBASSEMBLY
+}
+
+MaybeLocal<WasmModuleObject> WasmModuleObject::Deserialize(
+    Isolate* v8_isolate, std::span<const uint8_t> wire_bytes,
+    std::span<const uint8_t> serialized_bytes) {
+  return Deserialize(v8_isolate, wire_bytes, serialized_bytes,
+                     CompileOptions{});
+}
+
+MaybeLocal<WasmModuleObject> WasmModuleObject::Deserialize(
+    Isolate* v8_isolate, std::span<const uint8_t> wire_bytes,
+    std::span<const uint8_t> serialized_bytes, const CompileOptions& options) {
+#if V8_ENABLE_WEBASSEMBLY
+  TRACE_EVENT0("v8.wasm", "wasm.DeserializeModule");
+  i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(v8_isolate);
+  i::wasm::CompileTimeImports compile_imports =
+      i::wasm::CompileTimeImportsFromOptions(options);
+  i::wasm::WasmEnabledFeatures enabled_features =
+      i::wasm::WasmEnabledFeatures::FromIsolate(i_isolate);
+  base::UniqueArray<const uint8_t> wire_bytes_copy =
+      base::UniqueCopyOf(wire_bytes);
+  i::MaybeDirectHandle<i::WasmModuleObject> maybe_module =
+      i::wasm::DeserializeNativeModule(
+          i_isolate, enabled_features, base::VectorOf(serialized_bytes),
+          wire_bytes_copy, compile_imports, options.source_url);
+  if (maybe_module.is_null()) return {};
+  return Utils::ToLocal(maybe_module.ToHandleChecked());
+#else
+  Utils::ApiCheck(false, "WasmModuleObject::Deserialize",
                   "WebAssembly support is not enabled");
   UNREACHABLE();
 #endif  // V8_ENABLE_WEBASSEMBLY

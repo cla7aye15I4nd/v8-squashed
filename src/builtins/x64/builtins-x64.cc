@@ -1379,6 +1379,11 @@ void Builtins::Generate_InterpreterEntryTrampoline(
   FrameScope frame_scope(masm, StackFrame::MANUAL);
   __ pushq(rbp);  // Caller's frame pointer.
   __ movq(rbp, rsp);
+#ifdef V8_ENABLE_SANDBOX
+  // Ensure the pushed context has the cage base bits set so an uncaged Smi
+  // cannot forge a StackFrame::Type marker at kContextOffset.
+  __ orq(kContextRegister, kPtrComprCageBaseRegister);
+#endif                                       // V8_ENABLE_SANDBOX
   __ Push(kContextRegister);                 // Callee's context.
   __ Push(kJavaScriptCallTargetRegister);    // Callee's JS function.
   __ Push(kJavaScriptCallArgCountRegister);  // Actual argument count.
@@ -2179,9 +2184,14 @@ void Builtins::Generate_BaselineOutOfLinePrologue(MacroAssembler* masm) {
     ASM_CODE_COMMENT_STRING(masm, "Frame Setup");
     __ EnterFrame(StackFrame::BASELINE);
 
-    __ Push(descriptor.GetRegisterParameter(
-        BaselineOutOfLinePrologueDescriptor::kCalleeContext));  // Callee's
-                                                                // context.
+    Register callee_context = descriptor.GetRegisterParameter(
+        BaselineOutOfLinePrologueDescriptor::kCalleeContext);
+#ifdef V8_ENABLE_SANDBOX
+    // Ensure the pushed context has the cage base bits set so an uncaged Smi
+    // cannot forge a StackFrame::Type marker at kContextOffset.
+    __ orq(callee_context, kPtrComprCageBaseRegister);
+#endif                        // V8_ENABLE_SANDBOX
+    __ Push(callee_context);  // Callee's context.
     Register callee_js_function = descriptor.GetRegisterParameter(
         BaselineOutOfLinePrologueDescriptor::kClosure);
     DCHECK_EQ(callee_js_function, kJavaScriptCallTargetRegister);
@@ -4032,9 +4042,11 @@ void ReturnFromStackSwitchingBuiltin(MacroAssembler* masm, Builtin builtin,
   }
 }
 
-// The sp saved in a stack's jump buffer is always 16-byte aligned: SwitchStacks
-// and WasmFXSuspend record rsp right after PrepareCallCFunction aligned it.
-// Code that pads pushes after LoadJumpBuffer(..., false) relies on this.
+// The sp saved in a stack's jump buffer is 16-byte aligned: SwitchStacks and
+// WasmFXSuspend record rsp right after PrepareCallCFunction aligned it, and
+// inlined WasmFXResume records the Wasm frame's rsp (which is guaranteed
+// 16-byte aligned when V8_X64_16BYTE_STACK_ALIGNMENT is enabled). Code that
+// pads pushes after LoadJumpBuffer(..., false) relies on this.
 void AssertJumpBufferSpAligned(MacroAssembler* masm) {
   if constexpr (V8_X64_16BYTE_STACK_ALIGNMENT_BOOL) {
     if (v8_flags.debug_code) __ CheckStackAlignment();
@@ -4755,20 +4767,8 @@ void Builtins::Generate_WasmReject(MacroAssembler* masm) {
 }
 
 void Builtins::Generate_WasmFXResume(MacroAssembler* masm) {
-  __ EnterFrame(StackFrame::WASM_STACK_EXIT);
-  Register target_stack = WasmFXResumeDescriptor::GetRegisterParameter(0);
-  Register arg_buffer = WasmFXResumeDescriptor::GetRegisterParameter(1);
-  Label return_;
-  SwitchStacks(masm, ExternalReference::wasm_resume_wasmfx_stack(),
-               target_stack, &return_, no_reg, {target_stack, arg_buffer});
-  LoadJumpBuffer(masm, target_stack, true);
+  // On x64, WasmFX resume is inlined in CodeGenerator (kArchCallWasmFunction).
   __ Trap();
-  __ bind(&return_);
-  __ endbr64();
-  // Return the arg buffer.
-  __ movq(kReturnRegister0, WasmFXReturnDescriptor::GetRegisterParameter(0));
-  __ LeaveFrame(StackFrame::WASM_STACK_EXIT);
-  ReturnFromStackSwitchingBuiltin(masm, Builtin::kWasmFXResume, 0);
 }
 
 void Builtins::Generate_WasmFXResumeThrow(MacroAssembler* masm) {

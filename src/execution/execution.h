@@ -9,10 +9,6 @@
 #include "src/base/vector.h"
 #include "src/common/globals.h"
 
-#if defined(V8_TARGET_ARCH_X64)
-#define V8_HAS_JS_BUILTIN_ENTRY 1
-#endif
-
 namespace v8 {
 namespace internal {
 
