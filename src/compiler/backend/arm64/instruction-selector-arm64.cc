@@ -7091,108 +7091,17 @@ std::optional<InstructionCode> TryMapCanonicalShuffleToInstr(
   return {};
 }
 
-using ShufflePair = std::pair<InstructionCode, InstructionCode>;
-std::optional<ShufflePair> TryMapCanonicalShuffleToShufflePair(
-    CanonicalShuffle shuffle) {
-  using CanonicalToInstr = std::pair<CanonicalShuffle, ShufflePair>;
-
-#define CANONICAL_TO_INSTRS(canonical, opcode1, size1, opcode2, size2) \
-  {                                                                    \
-    CanonicalShuffle::canonical, {                                     \
-      opcode1 | LaneSizeField::encode(size1),                          \
-          opcode2 | LaneSizeField::encode(size2)                       \
-    }                                                                  \
-  }
-
-  static constexpr std::array arch_shuffles = std::to_array<CanonicalToInstr>({
-      CANONICAL_TO_INSTRS(kS8x8DeinterleaveEvenEven, kArm64S128UnzipLeft,
-                          LaneSize::kL8, kArm64S128UnzipLeft, LaneSize::kL8),
-      CANONICAL_TO_INSTRS(kS8x8DeinterleaveOddEven, kArm64S128UnzipRight,
-                          LaneSize::kL8, kArm64S128UnzipLeft, LaneSize::kL8),
-      CANONICAL_TO_INSTRS(kS8x8DeinterleaveEvenOdd, kArm64S128UnzipLeft,
-                          LaneSize::kL8, kArm64S128UnzipRight, LaneSize::kL8),
-      CANONICAL_TO_INSTRS(kS8x8DeinterleaveOddOdd, kArm64S128UnzipRight,
-                          LaneSize::kL8, kArm64S128UnzipRight, LaneSize::kL8),
-      // 16x4 Arm64 instructions selected using special 8x8 patterns
-      CANONICAL_TO_INSTRS(kS16x4DeinterleaveEvenEven, kArm64S128UnzipLeft,
-                          LaneSize::kL16, kArm64S128UnzipLeft, LaneSize::kL16),
-      CANONICAL_TO_INSTRS(kS16x4DeinterleaveOddEven, kArm64S128UnzipRight,
-                          LaneSize::kL16, kArm64S128UnzipLeft, LaneSize::kL16),
-      CANONICAL_TO_INSTRS(kS16x4DeinterleaveEvenOdd, kArm64S128UnzipLeft,
-                          LaneSize::kL16, kArm64S128UnzipRight, LaneSize::kL16),
-      CANONICAL_TO_INSTRS(kS16x4DeinterleaveOddOdd, kArm64S128UnzipRight,
-                          LaneSize::kL16, kArm64S128UnzipRight, LaneSize::kL16),
-  });
-#undef CANONICAL_TO_INSTRS
-
-  for (const auto& [canonical, instr_opcodes] : arch_shuffles) {
-    if (canonical == shuffle) {
-      return instr_opcodes;
-    }
-  }
-  return {};
-}
-
-using ShuffleTriplet =
-    std::tuple<InstructionCode, InstructionCode, InstructionCode>;
-std::optional<ShuffleTriplet> TryMapCanonicalShuffleToShuffleTriplet(
-    CanonicalShuffle shuffle) {
-  using CanonicalToInstr = std::tuple<CanonicalShuffle, ShuffleTriplet>;
-
-#define CANONICAL_TO_INSTRS(canonical, opcode1, size1, opcode2, size2, \
-                            opcode3, size3)                            \
-  {                                                                    \
-    CanonicalShuffle::canonical, {                                     \
-      opcode1 | LaneSizeField::encode(size1),                          \
-          opcode2 | LaneSizeField::encode(size2),                      \
-          opcode3 | LaneSizeField::encode(size3)                       \
-    }                                                                  \
-  }
-
-  static constexpr std::array arch_shuffles = std::to_array<CanonicalToInstr>({
-      CANONICAL_TO_INSTRS(kS8x4DeinterleaveEvenEvenEven, kArm64S128UnzipLeft,
-                          LaneSize::kL8, kArm64S128UnzipLeft, LaneSize::kL8,
-                          kArm64S128UnzipLeft, LaneSize::kL8),
-      CANONICAL_TO_INSTRS(kS8x4DeinterleaveOddEvenEven, kArm64S128UnzipRight,
-                          LaneSize::kL8, kArm64S128UnzipLeft, LaneSize::kL8,
-                          kArm64S128UnzipLeft, LaneSize::kL8),
-      CANONICAL_TO_INSTRS(kS8x4DeinterleaveEvenOddEven, kArm64S128UnzipLeft,
-                          LaneSize::kL8, kArm64S128UnzipRight, LaneSize::kL8,
-                          kArm64S128UnzipLeft, LaneSize::kL8),
-      CANONICAL_TO_INSTRS(kS8x4DeinterleaveOddOddEven, kArm64S128UnzipRight,
-                          LaneSize::kL8, kArm64S128UnzipRight, LaneSize::kL8,
-                          kArm64S128UnzipLeft, LaneSize::kL8),
-      CANONICAL_TO_INSTRS(kS8x4DeinterleaveEvenEvenOdd, kArm64S128UnzipLeft,
-                          LaneSize::kL8, kArm64S128UnzipLeft, LaneSize::kL8,
-                          kArm64S128UnzipRight, LaneSize::kL8),
-      CANONICAL_TO_INSTRS(kS8x4DeinterleaveOddEvenOdd, kArm64S128UnzipRight,
-                          LaneSize::kL8, kArm64S128UnzipLeft, LaneSize::kL8,
-                          kArm64S128UnzipRight, LaneSize::kL8),
-      CANONICAL_TO_INSTRS(kS8x4DeinterleaveEvenOddOdd, kArm64S128UnzipLeft,
-                          LaneSize::kL8, kArm64S128UnzipRight, LaneSize::kL8,
-                          kArm64S128UnzipRight, LaneSize::kL8),
-      CANONICAL_TO_INSTRS(kS8x4DeinterleaveOddOddOdd, kArm64S128UnzipRight,
-                          LaneSize::kL8, kArm64S128UnzipRight, LaneSize::kL8,
-                          kArm64S128UnzipRight, LaneSize::kL8),
-  });
-#undef CANONICAL_TO_INSTRS
-
-  for (const auto& [canonical, instr_opcodes] : arch_shuffles) {
-    if (canonical == shuffle) {
-      return instr_opcodes;
-    }
-  }
-  return {};
-}
-
 template <size_t ShuffleSize>
 bool TryCanonicalShuffle(InstructionSelector* selector, OpIndex node,
                          OpIndex input0, OpIndex input1,
-                         std::array<uint8_t, ShuffleSize> shuffle)
+                         std::array<uint8_t, ShuffleSize> shuffle,
+                         bool is_swizzle = false)
   requires(ShuffleSize == kSimd128Size || ShuffleSize == kSimd128HalfSize ||
            ShuffleSize == kSimd128QuarterSize)
 {
-  const CanonicalShuffle canonical = SimdShuffle::TryMatchCanonical(shuffle);
+  DCHECK_IMPLIES(is_swizzle, input0 == input1);
+  const CanonicalShuffle canonical =
+      SimdShuffle::TryMatchCanonical(shuffle, is_swizzle);
 
   if (canonical == CanonicalShuffle::kUnknown) return false;
 
@@ -7238,39 +7147,6 @@ bool TryCanonicalShuffle(InstructionSelector* selector, OpIndex node,
       selector->Emit(kArm64S128ZipLeft | LaneSizeField::encode(LaneSize::kL16),
                      g.DefineAsRegister(node), g.UseRegister(input0), temp);
       return true;
-    }
-  }
-
-  if constexpr (ShuffleSize == kSimd128HalfSize ||
-                ShuffleSize == kSimd128QuarterSize) {
-    if (std::optional<ShufflePair> instr_opcodes =
-            TryMapCanonicalShuffleToShufflePair(canonical)) {
-      const InstructionCode opcode1 = instr_opcodes.value().first;
-      const InstructionCode opcode2 = instr_opcodes.value().second;
-      InstructionOperand temp = g.TempSimd128Register();
-      selector->Emit(opcode1, temp, g.UseRegister(input0),
-                     g.UseRegister(input1));
-      selector->Emit(opcode2, g.DefineAsRegister(node), temp, temp);
-      return true;
-    }
-  }
-
-  if constexpr (ShuffleSize == kSimd128QuarterSize) {
-    // Performing three operations can still be better than a TBL when we have
-    // two inputs due to their fixed nature and the chances of copies being
-    // introduced.
-    if (input0 != input1) {
-      if (std::optional<ShuffleTriplet> instr_opcodes =
-              TryMapCanonicalShuffleToShuffleTriplet(canonical)) {
-        const auto [opcode1, opcode2, opcode3] = *instr_opcodes;
-        InstructionOperand temp1 = g.TempSimd128Register();
-        InstructionOperand temp2 = g.TempSimd128Register();
-        selector->Emit(opcode1, temp1, g.UseRegister(input0),
-                       g.UseRegister(input1));
-        selector->Emit(opcode2, temp2, temp1, temp1);
-        selector->Emit(opcode3, g.DefineAsRegister(node), temp2, temp2);
-        return true;
-      }
     }
   }
 
@@ -7498,7 +7374,9 @@ void InstructionSelector::VisitI8x4Shuffle(OpIndex node) {
     return;
   }
 
-  if (TryCanonicalShuffle(this, node, input0, input1, shuffle)) return;
+  if (TryCanonicalShuffle(this, node, input0, input1, shuffle, is_swizzle)) {
+    return;
+  }
 
   if (SimdShuffle::TryMatch16x2Shuffle(shuffle.data(), shuffle16x2.data())) {
     EmitShuffle2<16>(this, node, input0, input1, shuffle16x2);
@@ -7538,6 +7416,14 @@ void InstructionSelector::VisitI8x8Shuffle(OpIndex node) {
     }
     return;
   }
+
+  // Two-input patterns with identical operands. Checked after the 64x1 and
+  // 32x2 cases so that splats still select dup.
+  if (is_swizzle &&
+      TryCanonicalShuffle(this, node, input0, input1, shuffle, is_swizzle)) {
+    return;
+  }
+
   std::array<uint8_t, 4> shuffle16x4;
   if (SimdShuffle::TryMatch16x4Shuffle(shuffle.data(), shuffle16x4.data())) {
     if (SimdShuffle::TryMatchSplat<4>(shuffle16x4, &index)) {
@@ -7608,6 +7494,14 @@ void InstructionSelector::VisitI8x16Shuffle(OpIndex node) {
     }
     return;
   }
+
+  // Two-input patterns with identical operands. Checked after the 64x2 case
+  // so that splats still select dup.
+  if (is_swizzle &&
+      TryCanonicalShuffle(this, node, input0, input1, shuffle, is_swizzle)) {
+    return;
+  }
+
   std::array<uint8_t, 4> shuffle32x4;
   uint8_t from = 0;
   uint8_t to = 0;
@@ -7660,7 +7554,7 @@ void InstructionSelector::VisitI8x16Shuffle(OpIndex node) {
   std::array<uint8_t, kSimd128HalfSize> bottom_shuffle;
   std::copy_n(shuffle.begin(), kSimd128HalfSize, bottom_shuffle.begin());
   std::optional<InstructionCode> instr_opcode = TryMapCanonicalShuffleToInstr(
-      SimdShuffle::TryMatchCanonical(bottom_shuffle));
+      SimdShuffle::TryMatchCanonical(bottom_shuffle, is_swizzle));
 
   std::array<uint8_t, 8> shuffle16x8;
   if (SimdShuffle::TryMatch16x8Shuffle(shuffle.data(), shuffle16x8.data())) {

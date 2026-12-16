@@ -639,9 +639,11 @@ static_assert(sizeof(EffectDimensions) == sizeof(EffectDimensions::Bits));
 // scheduled in the middle of an inline allocation. As long as we didn't lower
 // to raw heap accesses yet, pure allocating operations or operations reading
 // immutable memory can float freely. As soon as there are raw heap accesses,
-// they become more restricted in their movement. Note that calls are not the
-// most side-effectful operations, as they do not leave the heap in an
-// inconsistent state, so they do not need to be marked as raw heap access.
+// they become more restricted in their movement. Note that most calls are not
+// the most side-effectful operations, as they do not leave the heap in an
+// inconsistent state, so they do not need to be marked as raw heap access
+// (exceptions include calls that read or produce unrooted tagged off-heap
+// buffers, such as WasmFX builtins and `wasm_cont_bind`).
 struct __attribute__((packed)) OpEffects {
   EffectDimensions produces;
   EffectDimensions consumes;
@@ -2897,8 +2899,7 @@ struct ConstantOp : FixedArityOperationT<0, ConstantOp> {
     kRelocatableWasmCall,
     kRelocatableWasmStubCall,
     kRelocatableWasmIndirectCallTarget,
-    kRelocatableWasmCanonicalSignatureId,
-    kRelocatableWasmCodePointer
+    kRelocatableWasmCanonicalSignatureId
   };
 
   Kind kind;
@@ -2950,7 +2951,6 @@ struct ConstantOp : FixedArityOperationT<0, ConstantOp> {
       case Kind::kTrustedHeapObject:
       case Kind::kRelocatableWasmCall:
       case Kind::kRelocatableWasmStubCall:
-      case Kind::kRelocatableWasmCodePointer:
         return RegisterRepresentation::WordPtr();
       case Kind::kRelocatableWasmIndirectCallTarget:
         return RegisterRepresentation::Word32();
@@ -3056,8 +3056,7 @@ struct ConstantOp : FixedArityOperationT<0, ConstantOp> {
            kind == Kind::kRelocatableWasmCall ||
            kind == Kind::kRelocatableWasmStubCall ||
            kind == Kind::kRelocatableWasmCanonicalSignatureId ||
-           kind == Kind::kRelocatableWasmIndirectCallTarget ||
-           kind == Kind::kRelocatableWasmCodePointer;
+           kind == Kind::kRelocatableWasmIndirectCallTarget;
   }
 
   auto options() const { return std::tuple{kind, storage}; }
@@ -3074,7 +3073,6 @@ struct ConstantOp : FixedArityOperationT<0, ConstantOp> {
       case Kind::kRelocatableWasmStubCall:
       case Kind::kRelocatableWasmIndirectCallTarget:
       case Kind::kRelocatableWasmCanonicalSignatureId:
-      case Kind::kRelocatableWasmCodePointer:
         return HashWithOptions(storage.integral);
       case Kind::kFloat32:
         return HashWithOptions(storage.float32.get_bits());
@@ -3106,7 +3104,6 @@ struct ConstantOp : FixedArityOperationT<0, ConstantOp> {
       case Kind::kRelocatableWasmStubCall:
       case Kind::kRelocatableWasmCanonicalSignatureId:
       case Kind::kRelocatableWasmIndirectCallTarget:
-      case Kind::kRelocatableWasmCodePointer:
         return storage.integral == other.storage.integral;
       case Kind::kFloat32:
         // Using a bit_cast to uint32_t in order to return false when comparing
@@ -3141,10 +3138,16 @@ struct ConstantOp : FixedArityOperationT<0, ConstantOp> {
     return kind == Kind::kRelocatableWasmCall ||
            kind == Kind::kRelocatableWasmStubCall ||
            kind == Kind::kRelocatableWasmCanonicalSignatureId ||
-           kind == Kind::kRelocatableWasmIndirectCallTarget ||
-           kind == Kind::kRelocatableWasmCodePointer;
+           kind == Kind::kRelocatableWasmIndirectCallTarget;
   }
 };
+
+// Controls whether a memory access may be reordered across allocations / GC
+// safepoints (when `kDisallowed`, the op uses `CanDoRawHeapAccess()` to produce
+// `after_raw_heap_access` and consume `before_raw_heap_access`), e.g. accessing
+// untracked off-heap buffers holding raw tagged references or retired WasmFX
+// stacks that a memory-reducing major GC may unmap.
+enum class GCReordering : uint8_t { kAllowed = 0, kDisallowed = 1 };
 
 // Load `loaded_rep` from: base + offset + index * 2^element_size_log2.
 // For Kind::tagged_base: subtract kHeapObjectTag,
@@ -3323,8 +3326,9 @@ struct LoadOp : OperationT<LoadOp> {
   Kind kind;
   MemoryRepresentation loaded_rep;
   RegisterRepresentation result_rep;
-  uint8_t element_size_log2;  // multiply index with 2^element_size_log2
-  int32_t offset;             // add offset to scaled index
+  uint8_t element_size_log2 : 7;  // multiply index with 2^element_size_log2
+  GCReordering gc_reordering : 1;
+  int32_t offset;  // add offset to scaled index
 
   std::optional<AtomicMemoryOrder> memory_order() const {
     return kind.memory_order();
@@ -3341,6 +3345,9 @@ struct LoadOp : OperationT<LoadOp> {
       effects = effects.CanReadMemory();
     }
     if (kind.with_trap_handler) effects = effects.CanLeaveCurrentFunction();
+    if (gc_reordering == GCReordering::kDisallowed) {
+      effects = effects.CanDoRawHeapAccess();
+    }
     if (kind.is_atomic()) {
       // Atomic load should not be reordered with other loads.
       effects = effects.CanWriteMemory();
@@ -3371,13 +3378,16 @@ struct LoadOp : OperationT<LoadOp> {
 
   LoadOp(OpIndex base, OptionalOpIndex index, Kind kind,
          MemoryRepresentation loaded_rep, RegisterRepresentation result_rep,
-         int32_t offset, uint8_t element_size_log2)
+         int32_t offset, uint8_t element_size_log2,
+         GCReordering gc_reordering = GCReordering::kAllowed)
       : Base(1 + index.valid()),
         kind(kind),
         loaded_rep(loaded_rep),
         result_rep(result_rep),
         element_size_log2(element_size_log2),
+        gc_reordering(gc_reordering),
         offset(offset) {
+    DCHECK_EQ(this->element_size_log2, element_size_log2);
     input(0) = base;
     if (index.valid()) {
       input(1) = index.value();
@@ -3387,7 +3397,7 @@ struct LoadOp : OperationT<LoadOp> {
   template <typename Fn, typename Mapper>
   V8_INLINE auto Explode(Fn fn, Mapper& mapper) const {
     return fn(mapper.Map(base()), mapper.Map(index()), kind, loaded_rep,
-              result_rep, offset, element_size_log2);
+              result_rep, offset, element_size_log2, gc_reordering);
   }
 
   void Validate(const Graph& graph) const {
@@ -3398,18 +3408,22 @@ struct LoadOp : OperationT<LoadOp> {
     DCHECK_IMPLIES(element_size_log2 > 0, index().valid());
     DCHECK_IMPLIES(kind.maybe_unaligned,
                    !SupportedOperations::IsUnalignedLoadSupported(loaded_rep));
+    DCHECK_IMPLIES(gc_reordering == GCReordering::kDisallowed,
+                   !kind.is_immutable && !kind.is_atomic());
   }
   static LoadOp& New(Graph* graph, OpIndex base, OptionalOpIndex index,
                      Kind kind, MemoryRepresentation loaded_rep,
                      RegisterRepresentation result_rep, int32_t offset,
-                     uint8_t element_size_log2) {
+                     uint8_t element_size_log2,
+                     GCReordering gc_reordering = GCReordering::kAllowed) {
     return Base::New(graph, 1 + index.valid(), base, index, kind, loaded_rep,
-                     result_rep, offset, element_size_log2);
+                     result_rep, offset, element_size_log2, gc_reordering);
   }
   void PrintInputs(std::ostream& os, const std::string& op_index_prefix) const;
   void PrintOptions(std::ostream& os) const;
   auto options() const {
-    return std::tuple{kind, loaded_rep, result_rep, offset, element_size_log2};
+    return std::tuple{kind,   loaded_rep,        result_rep,
+                      offset, element_size_log2, gc_reordering};
   }
   bool operator<(const LoadOp& other) const {
     return std::tuple{base(), index().value_or_invalid(), options()} <
@@ -3812,6 +3826,8 @@ struct StoreOp : OperationT<StoreOp> {
   WriteBarrierKind write_barrier;
   uint8_t element_size_log2;  // multiply index with 2^element_size_log2
   int32_t offset;             // add offset to scaled index
+  // True for initializing/transitioning heap stores as well as off-heap stores
+  // that disallow GC reordering (GCReordering::kDisallowed).
   bool maybe_initializing_or_transitioning;
   uint16_t trusted_pointer_tag_;
 
@@ -4745,11 +4761,12 @@ struct CallOp : OperationT<CallOp> {
 };
 
 struct EffectHandler {
-  wasm::EffectHandlerTagIndex tag_and_kind;
   Block* block;
+  wasm::EffectHandlerTagIndex tag_and_kind;
 #if V8_ENABLE_WEBASSEMBLY
   // TODO(thibaudm): Move the whole struct behind the guard.
-  wasm::CanonicalTypeIndex sig;
+  // Canonical signature of the suspended continuation (Invalid for switch).
+  wasm::CanonicalTypeIndex cont_sig;
 #endif
 
   bool is_switch() const { return tag_and_kind.is_switch(); }
@@ -4788,9 +4805,11 @@ struct CheckExceptionOp : FixedArityOperationT<1, CheckExceptionOp> {
         effect_handlers(effect_handlers),
         throwing_op_effects(throwing_op_effects) {
     // WasmFX effect handlers only apply to resume calls, which can execute
-    // arbitrary code and thus always have CanCallAnything() effects.
+    // arbitrary code and pass values through unrooted off-heap buffers, so they
+    // always have CanCallAnything().CanDoRawHeapAccess() effects.
     DCHECK_IMPLIES(!effect_handlers.empty(),
-                   throwing_op_effects == OpEffects().CanCallAnything());
+                   throwing_op_effects ==
+                       OpEffects().CanCallAnything().CanDoRawHeapAccess());
   }
 
   V8_EXPORT_PRIVATE void Validate(const Graph& graph) const;

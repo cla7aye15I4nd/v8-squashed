@@ -4932,6 +4932,93 @@ INSTANTIATE_TEST_SUITE_P(TurboshaftInstructionSelectorTest,
                          TurboshaftInstructionSelectorS128ShuffleTest,
                          ::testing::ValuesIn(kShuffles));
 
+// Two-input patterns that only select from one input.
+const S128ShuffleInst kSwizzles[] = {
+    {"kArm64S128ZipLeft",
+     kArm64S128ZipLeft,
+     8,
+     {{0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7}}},
+    {"kArm64S128ZipRight",
+     kArm64S128ZipRight,
+     16,
+     {{8, 9, 8, 9, 10, 11, 10, 11, 12, 13, 12, 13, 14, 15, 14, 15}}},
+    {"kArm64S128UnzipLeft",
+     kArm64S128UnzipLeft,
+     32,
+     {{0, 1, 2, 3, 8, 9, 10, 11, 0, 1, 2, 3, 8, 9, 10, 11}}},
+    {"kArm64S128UnzipRight",
+     kArm64S128UnzipRight,
+     8,
+     {{1, 3, 5, 7, 9, 11, 13, 15, 1, 3, 5, 7, 9, 11, 13, 15}}},
+    {"kArm64S128TransposeLeft",
+     kArm64S128TransposeLeft,
+     16,
+     {{0, 1, 0, 1, 4, 5, 4, 5, 8, 9, 8, 9, 12, 13, 12, 13}}},
+    {"kArm64S128TransposeRight",
+     kArm64S128TransposeRight,
+     32,
+     {{4, 5, 6, 7, 4, 5, 6, 7, 12, 13, 14, 15, 12, 13, 14, 15}}},
+};
+
+using TurboshaftInstructionSelectorS128SwizzleTest =
+    TurboshaftInstructionSelectorTestWithParam<S128ShuffleInst>;
+
+TEST_P(TurboshaftInstructionSelectorS128SwizzleTest, CanonicalTest) {
+  const S128ShuffleInst inst = GetParam();
+  const MachineType type = MachineType::Simd128();
+  // Either both inputs are the same, or only the second one is selected from.
+  for (bool same_input : {true, false}) {
+    std::array<uint8_t, kSimd128Size> shuffle = inst.shuffle;
+    if (!same_input) {
+      for (uint8_t& lane : shuffle) lane += kSimd128Size;
+    }
+    StreamBuilder m(this, type, type, type);
+    OpIndex input = m.Parameter(same_input ? 0 : 1);
+    m.Return(m.Simd128Shuffle(same_input ? input : m.Parameter(0), input,
+                              Simd128ShuffleOp::Kind::kI8x16, shuffle.data()));
+    Stream s = m.Build();
+    ASSERT_EQ(1U, s.size());
+    EXPECT_EQ(inst.arch_opcode, s[0]->arch_opcode());
+    EXPECT_EQ(inst.lane_size,
+              LaneSizeBits(LaneSizeField::decode(s[0]->opcode())));
+    EXPECT_EQ(s.ToVreg(input), s.ToVreg(s[0]->InputAt(0)));
+    EXPECT_EQ(s.ToVreg(input), s.ToVreg(s[0]->InputAt(1)));
+    EXPECT_EQ(1U, s[0]->OutputCount());
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(TurboshaftInstructionSelectorTest,
+                         TurboshaftInstructionSelectorS128SwizzleTest,
+                         ::testing::ValuesIn(kSwizzles));
+
+TEST_F(TurboshaftInstructionSelectorTest, NarrowSwizzle) {
+  const MachineType type = MachineType::Simd128();
+  const struct {
+    Simd128ShuffleOp::Kind kind;
+    ArchOpcode arch_opcode;
+    std::array<uint8_t, kSimd128HalfSize> shuffle;
+  } kCases[] = {
+      {Simd128ShuffleOp::Kind::kI8x8,
+       kArm64S128ZipLeft,
+       {{0, 0, 1, 1, 2, 2, 3, 3}}},
+      {Simd128ShuffleOp::Kind::kI8x8,
+       kArm64S128ZipRight,
+       {{8, 8, 9, 9, 10, 10, 11, 11}}},
+      {Simd128ShuffleOp::Kind::kI8x4, kArm64S128ZipLeft, {{0, 0, 1, 1}}},
+  };
+  for (const auto& test : kCases) {
+    StreamBuilder m(this, type, type);
+    m.Return(m.Simd128Shuffle(m.Parameter(0), m.Parameter(0), test.kind,
+                              test.shuffle.data()));
+    Stream s = m.Build();
+    ASSERT_EQ(1U, s.size());
+    EXPECT_EQ(test.arch_opcode, s[0]->arch_opcode());
+    EXPECT_EQ(8, LaneSizeBits(LaneSizeField::decode(s[0]->opcode())));
+    EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(s[0]->InputAt(0)));
+    EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(s[0]->InputAt(1)));
+  }
+}
+
 namespace {
 
 struct S128HalfShuffleInst {
@@ -5091,185 +5178,6 @@ INSTANTIATE_TEST_SUITE_P(TurboshaftInstructionSelectorTest,
 
 namespace {
 
-struct I8x4ShuffleInst {
-  const char* constructor_name;
-  ArchOpcode first_arch_opcode;
-  ArchOpcode second_arch_opcode;
-  int lane_size;
-  const std::array<uint8_t, 4> shuffle;
-};
-
-std::ostream& operator<<(std::ostream& os, const I8x4ShuffleInst& inst) {
-  return os << inst.constructor_name
-            << (inst.lane_size > 0 ? "." + std::to_string(inst.lane_size) : "");
-}
-
-const I8x4ShuffleInst kDeinterleaveShuffles[] = {
-    {"Even, Even",
-     kArm64S128UnzipLeft,
-     kArm64S128UnzipLeft,
-     8,
-     {{0, 4, 8, 12}}},
-    {"Odd, Even",
-     kArm64S128UnzipRight,
-     kArm64S128UnzipLeft,
-     8,
-     {{1, 5, 9, 13}}},
-    {"Even, Odd",
-     kArm64S128UnzipLeft,
-     kArm64S128UnzipRight,
-     8,
-     {{2, 6, 10, 14}}},
-    {"Odd, Odd",
-     kArm64S128UnzipRight,
-     kArm64S128UnzipRight,
-     8,
-     {{3, 7, 11, 15}}},
-};
-
-}  // namespace
-
-using TurboshaftInstructionSelectorI8x4ShuffleTest =
-    TurboshaftInstructionSelectorTestWithParam<I8x4ShuffleInst>;
-
-TEST_P(TurboshaftInstructionSelectorI8x4ShuffleTest, S128Deinterleave4) {
-  const I8x4ShuffleInst inst = GetParam();
-  const MachineType type = MachineType::Simd128();
-  StreamBuilder m(this, type, type, type, type);
-  m.Return(m.Simd128Shuffle(m.Parameter(0), m.Parameter(1),
-                            Simd128ShuffleOp::Kind::kI8x4,
-                            inst.shuffle.data()));
-  Stream s = m.Build();
-  ASSERT_EQ(2U, s.size());
-  EXPECT_EQ(inst.first_arch_opcode, s[0]->arch_opcode());
-  EXPECT_EQ(inst.lane_size,
-            LaneSizeBits(LaneSizeField::decode(s[0]->opcode())));
-  EXPECT_EQ(inst.second_arch_opcode, s[1]->arch_opcode());
-  EXPECT_EQ(inst.lane_size,
-            LaneSizeBits(LaneSizeField::decode(s[1]->opcode())));
-  EXPECT_EQ(s.ToVreg(s[0]->Output()), s.ToVreg(s[1]->InputAt(0)));
-  EXPECT_EQ(s.ToVreg(s[0]->Output()), s.ToVreg(s[1]->InputAt(1)));
-  EXPECT_EQ(1U, s[0]->OutputCount());
-}
-
-INSTANTIATE_TEST_SUITE_P(TurboshaftInstructionSelectorTest,
-                         TurboshaftInstructionSelectorI8x4ShuffleTest,
-                         ::testing::ValuesIn(kDeinterleaveShuffles));
-
-namespace {
-
-struct I8x4TripleShuffleInst {
-  const char* constructor_name;
-  ArchOpcode first_arch_opcode;
-  ArchOpcode second_arch_opcode;
-  ArchOpcode third_arch_opcode;
-  int lane_size;
-  const std::array<uint8_t, 4> shuffle;
-};
-
-std::ostream& operator<<(std::ostream& os, const I8x4TripleShuffleInst& inst) {
-  return os << inst.constructor_name;
-}
-
-const I8x4TripleShuffleInst kQuarterDeinterleaveShuffles[] = {
-    {"Even, Even, Even",
-     kArm64S128UnzipLeft,
-     kArm64S128UnzipLeft,
-     kArm64S128UnzipLeft,
-     8,
-     {{0, 8, 16, 24}}},
-    {"Odd, Even, Even",
-     kArm64S128UnzipRight,
-     kArm64S128UnzipLeft,
-     kArm64S128UnzipLeft,
-     8,
-     {{1, 9, 17, 25}}},
-    {"Even, Odd, Even",
-     kArm64S128UnzipLeft,
-     kArm64S128UnzipRight,
-     kArm64S128UnzipLeft,
-     8,
-     {{2, 10, 18, 26}}},
-    {"Odd, Odd, Even",
-     kArm64S128UnzipRight,
-     kArm64S128UnzipRight,
-     kArm64S128UnzipLeft,
-     8,
-     {{3, 11, 19, 27}}},
-    {"Even, Even, Odd",
-     kArm64S128UnzipLeft,
-     kArm64S128UnzipLeft,
-     kArm64S128UnzipRight,
-     8,
-     {{4, 12, 20, 28}}},
-    {"Odd, Even, Odd",
-     kArm64S128UnzipRight,
-     kArm64S128UnzipLeft,
-     kArm64S128UnzipRight,
-     8,
-     {{5, 13, 21, 29}}},
-    {"Even, Odd, Odd",
-     kArm64S128UnzipLeft,
-     kArm64S128UnzipRight,
-     kArm64S128UnzipRight,
-     8,
-     {{6, 14, 22, 30}}},
-    {"Odd, Odd, Odd",
-     kArm64S128UnzipRight,
-     kArm64S128UnzipRight,
-     kArm64S128UnzipRight,
-     8,
-     {{7, 15, 23, 31}}},
-};
-
-}  // namespace
-
-using TurboshaftInstructionSelectorI8x4TripleShuffleTest =
-    TurboshaftInstructionSelectorTestWithParam<I8x4TripleShuffleInst>;
-
-TEST_P(TurboshaftInstructionSelectorI8x4TripleShuffleTest,
-       S128Deinterleave4ThreeStage) {
-  const I8x4TripleShuffleInst inst = GetParam();
-  const MachineType type = MachineType::Simd128();
-  StreamBuilder m(this, type, type, type, type);
-  m.Return(m.Simd128Shuffle(m.Parameter(0), m.Parameter(1),
-                            Simd128ShuffleOp::Kind::kI8x4,
-                            inst.shuffle.data()));
-  Stream s = m.Build();
-
-  ASSERT_EQ(3U, s.size());
-  EXPECT_EQ(inst.first_arch_opcode, s[0]->arch_opcode());
-  EXPECT_EQ(inst.lane_size,
-            LaneSizeBits(LaneSizeField::decode(s[0]->opcode())));
-  EXPECT_EQ(inst.second_arch_opcode, s[1]->arch_opcode());
-  EXPECT_EQ(inst.lane_size,
-            LaneSizeBits(LaneSizeField::decode(s[1]->opcode())));
-  EXPECT_EQ(inst.third_arch_opcode, s[2]->arch_opcode());
-  EXPECT_EQ(inst.lane_size,
-            LaneSizeBits(LaneSizeField::decode(s[2]->opcode())));
-
-  // First shuffle consumes both inputs.
-  EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(s[0]->InputAt(0)));
-  EXPECT_EQ(s.ToVreg(m.Parameter(1)), s.ToVreg(s[0]->InputAt(1)));
-  EXPECT_EQ(1U, s[0]->OutputCount());
-
-  // Second shuffle operates on the temp produced by the first.
-  EXPECT_EQ(s.ToVreg(s[0]->Output()), s.ToVreg(s[1]->InputAt(0)));
-  EXPECT_EQ(s.ToVreg(s[0]->Output()), s.ToVreg(s[1]->InputAt(1)));
-  EXPECT_EQ(1U, s[1]->OutputCount());
-
-  // Third shuffle consumes the second's output and produces the result.
-  EXPECT_EQ(s.ToVreg(s[1]->Output()), s.ToVreg(s[2]->InputAt(0)));
-  EXPECT_EQ(s.ToVreg(s[1]->Output()), s.ToVreg(s[2]->InputAt(1)));
-  EXPECT_EQ(1U, s[2]->OutputCount());
-}
-
-INSTANTIATE_TEST_SUITE_P(TurboshaftInstructionSelectorTest,
-                         TurboshaftInstructionSelectorI8x4TripleShuffleTest,
-                         ::testing::ValuesIn(kQuarterDeinterleaveShuffles));
-
-namespace {
-
 struct DupAndShuffleInst {
   const char* constructor_name;
   ArchOpcode arch_opcode;
@@ -5310,6 +5218,14 @@ const DupAndShuffleInst kDupAndShuffles[] = {
      0,
      true,
      {{2, 3, 6, 7, 10, 11, 14, 15, 0, 1, 0, 1, 0, 1, 0, 1}}},
+    {"Dup 5 and swizzle ZipLeft",
+     kArm64S128ZipLeft,
+     3,
+     0,
+     8,
+     5,
+     true,
+     {{0, 0, 1, 1, 2, 2, 3, 3, 5, 5, 5, 5, 5, 5, 5, 5}}},
     {"Dup 8 and UnzipRight",
      kArm64S128UnzipRight,
      3,
@@ -6082,134 +5998,6 @@ TEST_F(TurboshaftInstructionSelectorTest, Shuffle8x8Test) {
     EXPECT_EQ(s.ToVreg(m.Parameter(1)), s.ToVreg(s[0]->InputAt(0)));
     EXPECT_EQ(s.ToVreg(m.Parameter(1)), s.ToVreg(s[0]->InputAt(1)));
     EXPECT_EQ(1U, s[0]->OutputCount());
-  }
-  {
-    const uint8_t shuffle[] = {
-        0, 4, 8, 12, 16, 20, 24, 28,
-    };
-    StreamBuilder m(this, type, type, type, type);
-    m.Return(m.Simd128Shuffle(m.Parameter(0), m.Parameter(1),
-                              Simd128ShuffleOp::Kind::kI8x8, shuffle));
-    Stream s = m.Build();
-    ASSERT_EQ(2U, s.size());
-    EXPECT_EQ(kArm64S128UnzipLeft, s[0]->arch_opcode());
-    EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(s[0]->InputAt(0)));
-    EXPECT_EQ(s.ToVreg(m.Parameter(1)), s.ToVreg(s[0]->InputAt(1)));
-    EXPECT_EQ(kArm64S128UnzipLeft, s[1]->arch_opcode());
-    EXPECT_EQ(s.ToVreg(s[0]->OutputAt(0)), s.ToVreg(s[1]->InputAt(0)));
-    EXPECT_EQ(s.ToVreg(s[0]->OutputAt(0)), s.ToVreg(s[1]->InputAt(1)));
-    EXPECT_EQ(1U, s[1]->OutputCount());
-  }
-  {
-    const uint8_t shuffle[] = {
-        1, 5, 9, 13, 17, 21, 25, 29,
-    };
-    StreamBuilder m(this, type, type, type, type);
-    m.Return(m.Simd128Shuffle(m.Parameter(0), m.Parameter(1),
-                              Simd128ShuffleOp::Kind::kI8x8, shuffle));
-    Stream s = m.Build();
-    ASSERT_EQ(2U, s.size());
-    EXPECT_EQ(kArm64S128UnzipRight, s[0]->arch_opcode());
-    EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(s[0]->InputAt(0)));
-    EXPECT_EQ(s.ToVreg(m.Parameter(1)), s.ToVreg(s[0]->InputAt(1)));
-    EXPECT_EQ(kArm64S128UnzipLeft, s[1]->arch_opcode());
-    EXPECT_EQ(s.ToVreg(s[0]->OutputAt(0)), s.ToVreg(s[1]->InputAt(0)));
-    EXPECT_EQ(s.ToVreg(s[0]->OutputAt(0)), s.ToVreg(s[1]->InputAt(1)));
-    EXPECT_EQ(1U, s[1]->OutputCount());
-  }
-  {
-    const uint8_t shuffle[] = {
-        2, 6, 10, 14, 18, 22, 26, 30,
-    };
-    StreamBuilder m(this, type, type, type, type);
-    m.Return(m.Simd128Shuffle(m.Parameter(0), m.Parameter(1),
-                              Simd128ShuffleOp::Kind::kI8x8, shuffle));
-    Stream s = m.Build();
-    ASSERT_EQ(2U, s.size());
-    EXPECT_EQ(kArm64S128UnzipLeft, s[0]->arch_opcode());
-    EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(s[0]->InputAt(0)));
-    EXPECT_EQ(s.ToVreg(m.Parameter(1)), s.ToVreg(s[0]->InputAt(1)));
-    EXPECT_EQ(kArm64S128UnzipRight, s[1]->arch_opcode());
-    EXPECT_EQ(s.ToVreg(s[0]->OutputAt(0)), s.ToVreg(s[1]->InputAt(0)));
-    EXPECT_EQ(s.ToVreg(s[0]->OutputAt(0)), s.ToVreg(s[1]->InputAt(1)));
-    EXPECT_EQ(1U, s[1]->OutputCount());
-  }
-  {
-    const uint8_t shuffle[] = {
-        3, 7, 11, 15, 19, 23, 27, 31,
-    };
-    StreamBuilder m(this, type, type, type, type);
-    m.Return(m.Simd128Shuffle(m.Parameter(0), m.Parameter(1),
-                              Simd128ShuffleOp::Kind::kI8x8, shuffle));
-    Stream s = m.Build();
-    ASSERT_EQ(2U, s.size());
-    EXPECT_EQ(kArm64S128UnzipRight, s[0]->arch_opcode());
-    EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(s[0]->InputAt(0)));
-    EXPECT_EQ(s.ToVreg(m.Parameter(1)), s.ToVreg(s[0]->InputAt(1)));
-    EXPECT_EQ(kArm64S128UnzipRight, s[1]->arch_opcode());
-    EXPECT_EQ(s.ToVreg(s[0]->OutputAt(0)), s.ToVreg(s[1]->InputAt(0)));
-    EXPECT_EQ(s.ToVreg(s[0]->OutputAt(0)), s.ToVreg(s[1]->InputAt(1)));
-    EXPECT_EQ(1U, s[1]->OutputCount());
-  }
-  {
-    const uint8_t shuffle[] = {0, 1, 8, 9, 16, 17, 24, 25};
-    StreamBuilder m(this, type, type, type, type);
-    m.Return(m.Simd128Shuffle(m.Parameter(0), m.Parameter(1),
-                              Simd128ShuffleOp::Kind::kI8x8, shuffle));
-    Stream s = m.Build();
-    ASSERT_EQ(2U, s.size());
-    EXPECT_EQ(kArm64S128UnzipLeft, s[0]->arch_opcode());
-    EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(s[0]->InputAt(0)));
-    EXPECT_EQ(s.ToVreg(m.Parameter(1)), s.ToVreg(s[0]->InputAt(1)));
-    EXPECT_EQ(kArm64S128UnzipLeft, s[1]->arch_opcode());
-    EXPECT_EQ(s.ToVreg(s[0]->OutputAt(0)), s.ToVreg(s[1]->InputAt(0)));
-    EXPECT_EQ(s.ToVreg(s[0]->OutputAt(0)), s.ToVreg(s[1]->InputAt(1)));
-    EXPECT_EQ(1U, s[1]->OutputCount());
-  }
-  {
-    const uint8_t shuffle[] = {2, 3, 10, 11, 18, 19, 26, 27};
-    StreamBuilder m(this, type, type, type, type);
-    m.Return(m.Simd128Shuffle(m.Parameter(0), m.Parameter(1),
-                              Simd128ShuffleOp::Kind::kI8x8, shuffle));
-    Stream s = m.Build();
-    ASSERT_EQ(2U, s.size());
-    EXPECT_EQ(kArm64S128UnzipRight, s[0]->arch_opcode());
-    EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(s[0]->InputAt(0)));
-    EXPECT_EQ(s.ToVreg(m.Parameter(1)), s.ToVreg(s[0]->InputAt(1)));
-    EXPECT_EQ(kArm64S128UnzipLeft, s[1]->arch_opcode());
-    EXPECT_EQ(s.ToVreg(s[0]->OutputAt(0)), s.ToVreg(s[1]->InputAt(0)));
-    EXPECT_EQ(s.ToVreg(s[0]->OutputAt(0)), s.ToVreg(s[1]->InputAt(1)));
-    EXPECT_EQ(1U, s[1]->OutputCount());
-  }
-  {
-    const uint8_t shuffle[] = {4, 5, 12, 13, 20, 21, 28, 29};
-    StreamBuilder m(this, type, type, type, type);
-    m.Return(m.Simd128Shuffle(m.Parameter(0), m.Parameter(1),
-                              Simd128ShuffleOp::Kind::kI8x8, shuffle));
-    Stream s = m.Build();
-    ASSERT_EQ(2U, s.size());
-    EXPECT_EQ(kArm64S128UnzipLeft, s[0]->arch_opcode());
-    EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(s[0]->InputAt(0)));
-    EXPECT_EQ(s.ToVreg(m.Parameter(1)), s.ToVreg(s[0]->InputAt(1)));
-    EXPECT_EQ(kArm64S128UnzipRight, s[1]->arch_opcode());
-    EXPECT_EQ(s.ToVreg(s[0]->OutputAt(0)), s.ToVreg(s[1]->InputAt(0)));
-    EXPECT_EQ(s.ToVreg(s[0]->OutputAt(0)), s.ToVreg(s[1]->InputAt(1)));
-    EXPECT_EQ(1U, s[1]->OutputCount());
-  }
-  {
-    const uint8_t shuffle[] = {6, 7, 14, 15, 22, 23, 30, 31};
-    StreamBuilder m(this, type, type, type, type);
-    m.Return(m.Simd128Shuffle(m.Parameter(0), m.Parameter(1),
-                              Simd128ShuffleOp::Kind::kI8x8, shuffle));
-    Stream s = m.Build();
-    ASSERT_EQ(2U, s.size());
-    EXPECT_EQ(kArm64S128UnzipRight, s[0]->arch_opcode());
-    EXPECT_EQ(s.ToVreg(m.Parameter(0)), s.ToVreg(s[0]->InputAt(0)));
-    EXPECT_EQ(s.ToVreg(m.Parameter(1)), s.ToVreg(s[0]->InputAt(1)));
-    EXPECT_EQ(kArm64S128UnzipRight, s[1]->arch_opcode());
-    EXPECT_EQ(s.ToVreg(s[0]->OutputAt(0)), s.ToVreg(s[1]->InputAt(0)));
-    EXPECT_EQ(s.ToVreg(s[0]->OutputAt(0)), s.ToVreg(s[1]->InputAt(1)));
-    EXPECT_EQ(1U, s[1]->OutputCount());
   }
 }
 

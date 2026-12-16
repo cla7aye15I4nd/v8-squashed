@@ -9,6 +9,7 @@
 
 #include "src/base/enum-set.h"
 #include "src/base/sanitizer/msan.h"
+#include "src/base/strong-alias.h"
 #include "src/base/unique-array.h"
 #include "src/codegen/assembler-inl.h"
 // TODO(clemensb): Remove dependences on compiler stuff.
@@ -918,12 +919,15 @@ class LiftoffCompiler {
     return !for_debugging && hints.is_valid() && !hints.has_calls_in_loop();
   }
 
+  using ForMetadataOnly = base::StrongAlias<struct ForMetadataOnlyTag, bool>;
+
   LiftoffCompiler(compiler::CallDescriptor* call_descriptor,
                   CompilationEnv* env, Zone* zone,
                   std::unique_ptr<AssemblerBuffer> buffer,
                   DebugSideTableBuilder* debug_sidetable_builder,
                   const LiftoffOptions& options,
-                  WasmFunctionCoverageData* coverage_data)
+                  WasmFunctionCoverageData* coverage_data,
+                  ForMetadataOnly for_metadata_only)
       : asm_(zone, std::move(buffer)),
         return_label_state_(zone),
         descriptor_(GetLoweredCallDescriptor(zone, call_descriptor)),
@@ -933,9 +937,13 @@ class LiftoffCompiler {
         func_index_(options.func_index),
         hints_(LoadBodyHints(env, options.func_index)),
         use_loop_hints_(ComputeUseLoopHints(options.for_debugging, hints_)),
+        for_metadata_only_(for_metadata_only),
         out_of_line_code_(zone),
         out_of_line_code_without_safepoints_(zone),
-        source_position_table_builder_(zone),
+        source_position_table_builder_(
+            zone, options.generate_source_positions
+                      ? SourcePositionTableBuilder::RECORD_SOURCE_POSITIONS
+                      : SourcePositionTableBuilder::OMIT_SOURCE_POSITIONS),
         trapping_instructions_(zone),
         zone_(zone),
         safepoint_table_builder_(zone_,
@@ -945,6 +953,7 @@ class LiftoffCompiler {
         next_dead_breakpoint_ptr_(options.dead_breakpoints.begin()),
         next_dead_breakpoint_end_(options.dead_breakpoints.end()),
         handlers_(zone),
+        encountered_call_instructions_(zone),
         max_steps_(options.max_steps),
         deopt_info_bytecode_offset_(options.deopt_info_bytecode_offset),
         deopt_location_kind_(options.deopt_location_kind) {
@@ -1471,7 +1480,7 @@ class LiftoffCompiler {
 
     if (V8_UNLIKELY(v8_flags.trace_wasm)) TraceFunctionEntry(decoder);
 
-    if (EnableCompilationHintsInfrastructure()) {
+    if (EnableCompilationHintsInfrastructure() && !for_metadata_only_) {
       base::MutexGuard mutex(&decoder->module_->compilation_hints_mutex);
       decoder->module_->feedback_slots_to_wire_byte_offsets.emplace(
           func_index_, std::vector<uint32_t>());
@@ -1689,7 +1698,8 @@ class LiftoffCompiler {
     DCHECK_EQ(num_exceptions_, 0);
     DCHECK_NULL(next_dead_breakpoint_ptr_);
 
-    if (v8_flags.wasm_inlining && !encountered_call_instructions_.empty()) {
+    if (v8_flags.wasm_inlining && !encountered_call_instructions_.empty() &&
+        !for_metadata_only_) {
       // Update the call targets stored in the WasmModule. Allocate and copy
       // the call targets before taking the (module-wide) mutex, to keep the
       // critical section short.
@@ -6168,8 +6178,9 @@ class LiftoffCompiler {
         LiftoffRegister acc = pinned.set(__ PopToRegister(pinned));
         LiftoffRegister rhs = pinned.set(__ PopToRegister(pinned));
         LiftoffRegister lhs = pinned.set(__ PopToRegister(pinned));
-#if V8_TARGET_ARCH_X64 || V8_TARGET_ARCH_IA32
-        // x86 platforms save a move when dst == acc, so prefer that.
+#if V8_TARGET_ARCH_X64 || V8_TARGET_ARCH_IA32 || V8_TARGET_ARCH_ARM64
+        // x86 and arm64 platforms save an instruction when dst == acc, so
+        // prefer that.
         LiftoffRegister dst = (acc == lhs || acc == rhs)
                                   ? __ GetUnusedRegister(res_rc, pinned)
                                   : __ GetUnusedRegister(res_rc, {acc}, pinned);
@@ -11630,7 +11641,7 @@ class LiftoffCompiler {
                       FeedbackConstants::kHeaderSlots <
                   static_cast<size_t>(std::numeric_limits<int>::max()));
 
-    if (EnableCompilationHintsInfrastructure()) {
+    if (EnableCompilationHintsInfrastructure() && !for_metadata_only_) {
       base::MutexGuard mutex(&decoder->module_->compilation_hints_mutex);
       decoder->module_->feedback_slots_to_wire_byte_offsets[func_index_]
           .push_back(decoder->pc_relative_offset());
@@ -11744,6 +11755,7 @@ class LiftoffCompiler {
   const int func_index_;
   const FunctionBodyHints hints_;
   const bool use_loop_hints_;
+  const ForMetadataOnly for_metadata_only_;
 #ifdef DEBUG
   uint32_t debug_loop_depth_ = 0;
 #endif
@@ -11800,7 +11812,7 @@ class LiftoffCompiler {
   // Holds the call target, or for "call_indirect" and "call_ref" the sentinels
   // {FunctionTypeFeedback::kCallIndirect} / {FunctionTypeFeedback::kCallRef}.
   // After compilation, this is transferred into {WasmModule::type_feedback}.
-  std::vector<uint32_t> encountered_call_instructions_;
+  SmallZoneVector<uint32_t, 32> encountered_call_instructions_;
 
   // Pointer to information passed from the fuzzer. The pointer will be
   // embedded in generated code, which will update the value at runtime.
@@ -11903,7 +11915,8 @@ WasmCompilationResult ExecuteLiftoffCompilation(
       context ? context->NewAssemblerBuffer(
                     LiftoffAssemblerBufferSize(func_body_size))
               : NewAssemblerBuffer(LiftoffAssemblerBufferSize(func_body_size)),
-      debug_sidetable_builder.get(), compiler_options, function_coverage_data);
+      debug_sidetable_builder.get(), compiler_options, function_coverage_data,
+      LiftoffCompiler::ForMetadataOnly{false});
   decoder.Decode();
   LiftoffCompiler* compiler = &decoder.interface();
   if (decoder.failed()) compiler->OnFirstError(&decoder);
@@ -11955,6 +11968,16 @@ WasmCompilationResult ExecuteLiftoffCompilation(
   result.result_tier = ExecutionTier::kLiftoff;
   result.for_debugging = compiler_options.for_debugging;
   result.frame_has_feedback_slot = v8_flags.wasm_inlining;
+  // Omitting source positions in compiled code is only supported for regular
+  // (non-debugging, non-deopt) compilations of module functions whose wire
+  // bytes are stored.
+  DCHECK_IMPLIES(
+      !compiler_options.generate_source_positions,
+      compiler_options.for_debugging == kNotForDebugging &&
+          compiler_options.deopt_location_kind == LocationKindForDeopt::kNone &&
+          compiler_options.func_index >= 0 &&
+          env->module->functions[compiler_options.func_index].code.is_set());
+  result.lazy_source_positions = !compiler_options.generate_source_positions;
   result.liftoff_frame_descriptions = compiler->ReleaseFrameDescriptions();
   if (auto* debug_sidetable = compiler_options.debug_sidetable) {
     *debug_sidetable = debug_sidetable_builder->GenerateDebugSideTable();
@@ -12119,21 +12142,60 @@ void LiftoffCompilationContext::ReleaseCode() {
   chunks_.clear();
 }
 
+namespace {
+
+// Recompile an existing Liftoff function solely to regenerate metadata
+// (either a {DebugSideTable} for debugging code or a source position table for
+// non-debugging code) without mutating {WasmModule}.
+template <typename Callback>
+auto RecompileLiftoffForMetadata(const WasmCode* code,
+                                 const LiftoffOptions& options,
+                                 DebugSideTableBuilder* debug_sidetable_builder,
+                                 const Callback& on_decoded) {
+  DCHECK(code->is_liftoff());
+  NativeModule* native_module = code->native_module();
+  const WasmModule* module = native_module->module();
+  const WasmFunction* function = &module->functions[code->index()];
+  // Hold on to the wire bytes storage while decoding the function body.
+  std::shared_ptr<WireBytesStorage> wire_bytes_storage =
+      native_module->compilation_state()->GetWireBytesStorage();
+  base::Vector<const uint8_t> function_bytes =
+      wire_bytes_storage->GetCode(function->code);
+  CompilationEnv env = CompilationEnv::ForModule(native_module);
+  FunctionBody func_body{function->sig, function->code.offset(),
+                         function_bytes.begin(), function_bytes.end()};
+
+  WasmFunctionCoverageData* coverage_data = nullptr;
+  if (V8_UNLIKELY(v8_flags.wasm_code_coverage)) {
+    DCHECK_NE(kNotForDebugging, options.for_debugging);
+    DCHECK_NOT_NULL(env.module_coverage_data);
+    int defined_function_index = code->index() - module->num_imported_functions;
+    coverage_data = env.module_coverage_data->GetFunctionCoverageData(
+        defined_function_index);
+    DCHECK_NOT_NULL(coverage_data);
+  }
+
+  Zone zone(GetWasmEngine()->allocator(), "LiftoffMetadataZone");
+  compiler::CallDescriptor* call_descriptor =
+      compiler::GetWasmCallDescriptor(&zone, function->sig);
+  WasmDetectedFeatures detected;
+  WasmFullDecoder<Decoder::NoValidationTag, LiftoffCompiler> decoder(
+      &zone, module, env.enabled_features, &detected, func_body,
+      call_descriptor, &env, &zone,
+      NewAssemblerBuffer(
+          LiftoffAssemblerBufferSize(static_cast<int>(function_bytes.size()))),
+      debug_sidetable_builder, options, coverage_data,
+      LiftoffCompiler::ForMetadataOnly{true});
+  decoder.Decode();
+  DCHECK(decoder.ok());
+  DCHECK(!decoder.interface().did_bailout());
+  return on_decoded(decoder.interface());
+}
+
+}  // namespace
+
 std::unique_ptr<DebugSideTable> GenerateLiftoffDebugSideTable(
     const WasmCode* code) {
-  auto* native_module = code->native_module();
-  auto* function = &native_module->module()->functions[code->index()];
-  ModuleWireBytes wire_bytes{native_module->wire_bytes()};
-  base::Vector<const uint8_t> function_bytes =
-      wire_bytes.GetFunctionBytes(function);
-  CompilationEnv env = CompilationEnv::ForModule(native_module);
-  FunctionBody func_body{function->sig, 0, function_bytes.begin(),
-                         function_bytes.end()};
-
-  Zone zone(GetWasmEngine()->allocator(), "LiftoffDebugSideTableZone");
-  auto call_descriptor = compiler::GetWasmCallDescriptor(&zone, function->sig);
-  DebugSideTableBuilder debug_sidetable_builder;
-  WasmDetectedFeatures detected;
   constexpr int kSteppingBreakpoints[] = {0};
   DCHECK(code->for_debugging() == kForDebugging ||
          code->for_debugging() == kForStepping);
@@ -12141,28 +12203,32 @@ std::unique_ptr<DebugSideTable> GenerateLiftoffDebugSideTable(
       code->for_debugging() == kForStepping
           ? base::ArrayVector(kSteppingBreakpoints)
           : base::Vector<const int>{};
-  WasmFunctionCoverageData* coverage_data = nullptr;
-  if (V8_UNLIKELY(v8_flags.wasm_code_coverage)) {
-    DCHECK_NOT_NULL(env.module_coverage_data);
-    int defined_function_index =
-        code->index() - native_module->module()->num_imported_functions;
-    coverage_data = env.module_coverage_data->GetFunctionCoverageData(
-        defined_function_index);
-    DCHECK_NOT_NULL(coverage_data);
-  }
-  WasmFullDecoder<Decoder::NoValidationTag, LiftoffCompiler> decoder(
-      &zone, native_module->module(), env.enabled_features, &detected,
-      func_body, call_descriptor, &env, &zone,
-      NewAssemblerBuffer(AssemblerBase::kDefaultBufferSize),
-      &debug_sidetable_builder,
-      LiftoffOptions{.func_index = code->index(),
-                     .for_debugging = code->for_debugging(),
-                     .breakpoints = breakpoints},
-      coverage_data);
-  decoder.Decode();
-  DCHECK(decoder.ok());
-  DCHECK(!decoder.interface().did_bailout());
-  return debug_sidetable_builder.GenerateDebugSideTable();
+  DebugSideTableBuilder debug_sidetable_builder;
+  LiftoffOptions options{.func_index = code->index(),
+                         .for_debugging = code->for_debugging(),
+                         .breakpoints = breakpoints,
+                         .generate_source_positions = false};
+  return RecompileLiftoffForMetadata(
+      code, options, &debug_sidetable_builder, [&](LiftoffCompiler&) {
+        return debug_sidetable_builder.GenerateDebugSideTable();
+      });
+}
+
+base::UniqueArray<uint8_t> GenerateLiftoffSourcePositionTable(
+    const WasmCode* code) {
+  TRACE_EVENT(TRACE_DISABLED_BY_DEFAULT("v8.wasm.detailed"),
+              "wasm.GenerateLiftoffSourcePositionTable");
+  DCHECK_EQ(kNotForDebugging, code->for_debugging());
+  LiftoffOptions options{.func_index = code->index(),
+                         .for_debugging = kNotForDebugging};
+  return RecompileLiftoffForMetadata(
+      code, options, nullptr, [&](LiftoffCompiler& compiler) {
+        // The recompilation must reproduce the exact same code.
+        CodeDesc desc;
+        compiler.GetCode(&desc);
+        CHECK_EQ(desc.instr_size, code->unpadded_binary_size());
+        return compiler.GetSourcePositionTable();
+      });
 }
 
 #undef __

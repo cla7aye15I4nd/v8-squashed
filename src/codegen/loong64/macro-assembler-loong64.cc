@@ -6,6 +6,7 @@
 
 #if V8_TARGET_ARCH_LOONG64
 
+#include <cstdint>
 #include <optional>
 
 #include "src/base/bits.h"
@@ -1808,6 +1809,21 @@ void MacroAssembler::Vld(VRegister vd, const MemOperand& vj, int* trap_pc) {
 
 void MacroAssembler::Vmove(VRegister dst, VRegister src) {
   if (dst != src) vaddi_bu(dst, src, 0);
+}
+
+void MacroAssembler::Vmove(VRegister dst, const int64_t (&vals)[2]) {
+  if (const std::optional<int16_t> imm13 = EncodeVldiImmediate(vals)) {
+    vldi(dst, *imm13);
+    return;
+  }
+  UseScratchRegisterScope temps(this);
+  Register scratch = temps.Acquire();
+  li(scratch, Operand(vals[0]));
+  vreplgr2vr_d(dst, scratch);
+  if (vals[0] != vals[1]) {
+    li(scratch, Operand(vals[1]));
+    vinsgr2vr_d(dst, scratch, 1);
+  }
 }
 
 void MacroAssembler::AdjustBaseAndOffsetVldrepl(
@@ -5288,7 +5304,14 @@ void MacroAssembler::StubPrologue(StackFrame::Type type) {
   PushCommonFrame(scratch);
 }
 
-void MacroAssembler::Prologue() { PushStandardFrame(a1); }
+void MacroAssembler::Prologue() {
+#ifdef V8_ENABLE_SANDBOX
+  // Ensure the pushed context is inside the pointer compression cage so an
+  // uncaged Smi cannot forge a StackFrame::Type marker at kContextOffset.
+  DecompressTagged(kContextRegister, kContextRegister);
+#endif  // V8_ENABLE_SANDBOX
+  PushStandardFrame(a1);
+}
 
 void MacroAssembler::EnterFrame(StackFrame::Type type) {
   ASM_CODE_COMMENT(this);
