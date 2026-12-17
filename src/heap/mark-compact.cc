@@ -224,16 +224,11 @@ class MarkingVerifier final : public ObjectVisitorWithCageBases,
       CHECK(current >= next_object_must_be_here_or_later);
       VisitObject(heap_->isolate(), object, this);
       next_object_must_be_here_or_later = current + size.value();
-      // The object is either part of a black area of black allocation or a
-      // regular black object.
       const MarkingBitmap* bitmap = page->marking_bitmap();
-      CHECK(bitmap->AllBitsSetInRange(MarkingBitmap::AddressToIndex(current),
-                                      MarkingBitmap::LimitAddressToIndex(
-                                          next_object_must_be_here_or_later)) ||
-            bitmap->AllBitsClearInRange(
-                MarkingBitmap::AddressToIndex(current) + 1,
-                MarkingBitmap::LimitAddressToIndex(
-                    next_object_must_be_here_or_later)));
+      CHECK(bitmap->AllBitsClearInRange(
+          MarkingBitmap::AddressToIndex(current) + 1,
+          MarkingBitmap::LimitAddressToIndex(
+              next_object_must_be_here_or_later)));
       current = next_object_must_be_here_or_later;
     }
   }
@@ -270,8 +265,7 @@ class MarkingVerifier final : public ObjectVisitorWithCageBases,
     }
 
     CHECK(HeapLayout::InReadOnlySpace(heap_object) ||
-          (v8_flags.black_allocated_pages &&
-           TrustedHeapLayout::InBlackAllocatedPage(heap_object)) ||
+          TrustedHeapLayout::InBlackAllocatedPage(heap_object) ||
           marking_state_->IsMarked(heap_object));
   }
 
@@ -1309,74 +1303,6 @@ class InternalizedStringTableCleaner final : public RootVisitor {
   int pointers_removed_ = 0;
 };
 
-#ifdef V8_COMPRESS_POINTERS
-class MarkExternalPointerFromExternalStringTable : public RootVisitor {
- public:
-  explicit MarkExternalPointerFromExternalStringTable(
-      ExternalPointerTable* shared_table, ExternalPointerTable::Space* space)
-      : visitor(shared_table, space) {}
-
-  void VisitRootPointers(Root root, const char* description,
-                         FullObjectSlot start, FullObjectSlot end) override {
-    // Visit all HeapObject pointers in [start, end).
-    for (FullObjectSlot p = start; p < end; ++p) {
-      Tagged<Object> o = *p;
-      if (IsHeapObject(o)) {
-        Tagged<HeapObject> heap_object = Cast<HeapObject>(o);
-        if (IsExternalString(heap_object)) {
-          Tagged<ExternalString> string = Cast<ExternalString>(heap_object);
-          string->VisitExternalPointers(&visitor);
-        } else {
-          // The original external string may have been internalized.
-          DCHECK(IsThinString(o));
-        }
-      }
-    }
-  }
-
- private:
-  class MarkExternalPointerTableVisitor : public ObjectVisitor {
-   public:
-    explicit MarkExternalPointerTableVisitor(ExternalPointerTable* table,
-                                             ExternalPointerTable::Space* space)
-        : table_(table), space_(space) {}
-    void VisitExternalPointer(Tagged<HeapObject> host,
-                              ExternalPointerSlot slot) override {
-      DCHECK(!slot.tag_range().IsEmpty());
-      DCHECK(IsSharedExternalPointerType(slot.tag_range()));
-      ExternalPointerHandle handle = slot.Relaxed_LoadHandle();
-      table_->Mark(space_, handle, slot.address(), slot.tag_range());
-    }
-    void VisitPointers(Tagged<HeapObject> host, ObjectSlot start,
-                       ObjectSlot end) override {
-      UNREACHABLE();
-    }
-    void VisitPointers(Tagged<HeapObject> host, MaybeObjectSlot start,
-                       MaybeObjectSlot end) override {
-      UNREACHABLE();
-    }
-    void VisitInstructionStreamPointer(Tagged<Code> host,
-                                       InstructionStreamSlot slot) override {
-      UNREACHABLE();
-    }
-    void VisitCodeTarget(Tagged<InstructionStream> host,
-                         RelocInfo* rinfo) override {
-      UNREACHABLE();
-    }
-    void VisitEmbeddedPointer(Tagged<InstructionStream> host,
-                              RelocInfo* rinfo) override {
-      UNREACHABLE();
-    }
-
-   private:
-    ExternalPointerTable* table_;
-    ExternalPointerTable::Space* space_;
-  };
-
-  MarkExternalPointerTableVisitor visitor;
-};
-#endif  // V8_COMPRESS_POINTERS
-
 // Implementation of WeakObjectRetainer for mark compact GCs. All marked objects
 // are retained.
 class MarkCompactWeakObjectRetainer final : public WeakObjectRetainer {
@@ -2221,18 +2147,6 @@ void MarkCompactCollector::MarkObjectsFromClientHeap(Isolate* client) {
       page->ReleaseSlotSet(TRUSTED_TO_SHARED_TRUSTED);
     }
   }
-
-#ifdef V8_COMPRESS_POINTERS
-  DCHECK(IsSharedExternalPointerType(kExternalStringResourceDataTag));
-  // All ExternalString resources are stored in the shared external pointer
-  // table. Mark entries from client heaps.
-  ExternalPointerTable& shared_table = client->shared_external_pointer_table();
-  ExternalPointerTable::Space* shared_space =
-      client->shared_external_pointer_space();
-  MarkExternalPointerFromExternalStringTable external_string_visitor(
-      &shared_table, shared_space);
-  client_heap->external_string_table_.Iterate(&external_string_visitor);
-#endif  // V8_COMPRESS_POINTERS
 }
 
 bool MarkCompactCollector::MarkTransitiveClosureFixpoint() {
@@ -4063,8 +3977,7 @@ void MarkCompactCollector::ClearNonTrivialWeakReferences() {
         // The value of the weak reference is alive.
         RecordSlot(slot.heap_object, HeapObjectSlot(location), value);
       } else {
-        DCHECK_IMPLIES(v8_flags.black_allocated_pages,
-                       !TrustedHeapLayout::InBlackAllocatedPage(value));
+        DCHECK(!TrustedHeapLayout::InBlackAllocatedPage(value));
         Tagged<Map> dead_map;
         if (!TryCast<Map>(value, &dead_map) ||
             !SpecialClearMapSlot(slot.heap_object, dead_map, slot.slot)) {
@@ -5113,8 +5026,7 @@ void MarkCompactCollector::EvacuatePagesInParallel() {
       LargePage* current = *(it++);
       Tagged<HeapObject> object = current->GetObject();
       // The black-allocated flag was already cleared in SweepLargeSpace().
-      DCHECK_IMPLIES(v8_flags.black_allocated_pages,
-                     !TrustedHeapLayout::InBlackAllocatedPage(object));
+      DCHECK(!TrustedHeapLayout::InBlackAllocatedPage(object));
       if (marking_state_->IsMarked(object)) {
         heap_->lo_space()->PromoteNewLargeObject(current);
         current->set_will_be_promoted(true);

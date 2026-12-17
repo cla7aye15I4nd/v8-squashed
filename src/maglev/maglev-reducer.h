@@ -500,6 +500,11 @@ class BranchBuilderBase {
   static BranchResult Abort() { return BranchResult::kAbort; }
 
  protected:
+  bool ShouldJump(bool value) const {
+    return jump_type_ ==
+           (value ? BranchType::kBranchIfTrue : BranchType::kBranchIfFalse);
+  }
+
   explicit BranchBuilderBase(BranchType jump_type) : jump_type_(jump_type) {}
   const Derived& derived() const { return *static_cast<const Derived*>(this); }
   BranchType jump_type_;
@@ -1180,7 +1185,8 @@ class MaglevReducer {
                                         ValueNode* done);
   VirtualObject* CreateJSStringIterator(compiler::MapRef map,
                                         ValueNode* string);
-  VirtualObject* CreateJSMapIterator(compiler::MapRef map, ValueNode* table);
+  VirtualObject* CreateJSCollectionIterator(compiler::MapRef map,
+                                            ValueNode* table);
   VirtualObject* CreateJSStringWrapper(ValueNode* value);
   VirtualObject* CreateJSPromiseObject();
   VirtualObject* CreateAsyncResumeTask(ValueNode* generator, ValueNode* value,
@@ -1397,6 +1403,7 @@ class MaglevReducer {
   V(GlobalIsFinite)                            \
   V(GlobalIsNaN)                               \
   V(MapPrototypeEntries)                       \
+  V(MapPrototypeGetSize)                       \
   V(MapPrototypeHas)                           \
   V(MapPrototypeKeys)                          \
   V(MapPrototypeValues)                        \
@@ -1424,6 +1431,9 @@ class MaglevReducer {
   V(RegExpPrototypeExec)                       \
   V(RegExpPrototypeTest)                       \
   V(ReturnReceiver)                            \
+  V(SetPrototypeEntries)                       \
+  V(SetPrototypeGetSize)                       \
+  V(SetPrototypeValues)                        \
   V(StringFromCharCode)                        \
   V(StringPrototypeCharAt)                     \
   V(StringPrototypeCharCodeAt)                 \
@@ -1494,8 +1504,11 @@ class MaglevReducer {
 
   MaybeReduceResult TryBuildLoadJSCollectionTable(CallArguments& args,
                                                   InstanceType instance_type);
-  MaybeReduceResult TryReduceMapIteratorCreation(CallArguments& args,
-                                                 IterationKind iteration_kind);
+  MaybeReduceResult TryReduceCollectionIteratorCreation(
+      compiler::JSFunctionRef target, CallArguments& args,
+      InstanceType instance_type, compiler::MapRef iterator_map);
+  MaybeReduceResult TryReduceCollectionPrototypeSize(
+      CallArguments& args, InstanceType instance_type);
 
   MaybeReduceResult TryReducePromiseThenImpl(const char* trace_name,
                                              CallArguments& args,
@@ -1619,13 +1632,14 @@ class MaglevReducer {
    public:
     using Label = typename Subgraph<BaseT>::Label;
 
-    BranchBuilder(Subgraph<BaseT>* sub, BranchType jump_type, Label* label)
-        : BranchBuilderBase<BranchBuilder>(jump_type),
+    BranchBuilder(Subgraph<BaseT>* sub, Label* else_label)
+        : BranchBuilderBase<BranchBuilder>(BranchType::kBranchIfFalse),
           sub_(sub),
-          label_(label) {}
+          else_label_(else_label) {}
 
     BranchResult FromBool(bool value) const {
-      return value ? BranchResult::kAlwaysTrue : BranchResult::kAlwaysFalse;
+      return this->ShouldJump(value) ? BranchResult::kAlwaysFalse
+                                     : BranchResult::kAlwaysTrue;
     }
 
     BranchResult BuildAbort(AbortReason reason) const {
@@ -1645,7 +1659,7 @@ class MaglevReducer {
 
    private:
     Subgraph<BaseT>* sub_;
-    Label* label_;
+    Label* else_label_;
   };
 
   BranchResult BuildBranchIfInt32Compare(BranchBuilder& b, Operation op,

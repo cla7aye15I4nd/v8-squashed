@@ -485,7 +485,6 @@
   'regress/regress-1049982-1': [SKIP],
   'regress/regress-1049982-2': [SKIP],
   # Maglev doesn't support fast API calls.
-  'compiler/fast-api-annotations': [SKIP],
   'compiler/fast-api-attributes': [SKIP],
   'compiler/fast-api-calls': [SKIP],
   'compiler/fast-api-calls-8args': [SKIP],
@@ -969,6 +968,7 @@
   'regress/wasm/regress-377620832': ['--drumbrake-exnref'],
   'regress/wasm/regress-410295354': ['--drumbrake-exnref'],
   'regress/wasm/regress-563427048': ['--drumbrake-exnref'],
+  'regress/wasm/regress-593731968-exnref': ['--drumbrake-exnref'],
   'wasm/exnref*': ['--drumbrake-exnref'],
   'wasm/gc-casts-exnref': ['--drumbrake-exnref'],
   'wasm/js-wrapper-typechecks': ['--drumbrake-exnref'],
@@ -2186,6 +2186,7 @@
   'sandbox/regress/regress-575053489': [SKIP],
   'sandbox/regress/regress-585341230': [SKIP],
   'sandbox/regress/regress-594607650': [SKIP],
+  'turbolev/escape-analysis-regress-596087343': [SKIP],
   'turboshaft/regress-539984773': [SKIP],
   'turboshaft/regress-587014652': [SKIP],
 
@@ -2325,9 +2326,6 @@
   # BUG(chromium:1394659) Skipped until issue is fixed to reduce noise on alerts.
   'wasm/log-code-after-post-message': [SKIP],
   'regress/regress-1394663': [SKIP],
-
-  # Skipped because it has contradictory flags.
-  'compiler/regress-crbug-1399490': [SKIP],
 
   # BUG(v8:13470) Skipped until we have a solution.
   'compiler/js-create-arguments': [SKIP],
@@ -3167,7 +3165,6 @@
 ['arch != x64 and arch != arm64 and arch != loong64 and arch != mips64 and arch != riscv64', {
   # Tests that include types only supported on x64/arm64.
   'compiler/fast-api-sequences-x64': [SKIP],
-  'compiler/fast-api-annotations': [SKIP],
   'regress/regress-505551322': [SKIP],
   'regress/regress-508672637': [SKIP],
   'regress/regress-fast-api-uint64-negative': [SKIP],

@@ -3145,8 +3145,9 @@ struct ConstantOp : FixedArityOperationT<0, ConstantOp> {
 // Controls whether a memory access may be reordered across allocations / GC
 // safepoints (when `kDisallowed`, the op uses `CanDoRawHeapAccess()` to produce
 // `after_raw_heap_access` and consume `before_raw_heap_access`), e.g. accessing
-// untracked off-heap buffers holding raw tagged references or retired WasmFX
-// stacks that a memory-reducing major GC may unmap.
+// untracked off-heap buffers holding raw tagged references, retired WasmFX
+// stacks that a memory-reducing major GC may unmap, or heap fields mutated
+// in-place by GC (such as Map::bit_field3_).
 enum class GCReordering : uint8_t { kAllowed = 0, kDisallowed = 1 };
 
 // Load `loaded_rep` from: base + offset + index * 2^element_size_log2.
@@ -7306,9 +7307,6 @@ struct FastApiCallParameters : public NON_EXPORTED_BASE(ZoneObject) {
 };
 
 struct FastApiCallOp : OperationT<FastApiCallOp> {
-  static constexpr uint32_t kSuccessValue = 1;
-  static constexpr uint32_t kFailureValue = 0;
-
   const FastApiCallParameters* parameters;
   base::Vector<const RegisterRepresentation> out_reps;
   LazyDeoptOnThrow lazy_deopt_on_throw;
@@ -7348,12 +7346,9 @@ struct FastApiCallOp : OperationT<FastApiCallOp> {
     const CTypeInfo& arg_type =
         parameters->c_signature()->ArgumentInfo(argument_index);
     uint8_t flags = static_cast<uint8_t>(arg_type.GetFlags());
-    START_ALLOW_USE_DEPRECATED()
-    if (flags & (static_cast<uint8_t>(CTypeInfo::Flags::kEnforceRangeBit) |
-                 static_cast<uint8_t>(CTypeInfo::Flags::kClampBit))) {
+    if (flags & static_cast<uint8_t>(CTypeInfo::Flags::kClampBit)) {
       return MaybeRegisterRepresentation::Float64();
     }
-    END_ALLOW_USE_DEPRECATED()
     switch (arg_type.GetType()) {
       case CTypeInfo::Type::kVoid:
         UNREACHABLE();
@@ -7449,10 +7444,9 @@ struct FastApiCallOp : OperationT<FastApiCallOp> {
                      arguments, parameters, out_reps);
   }
 
-  // out_reps[0] is always word32.
   auto options() const {
-    DCHECK_EQ(out_reps[0], RegisterRepresentation::Word32());
-    return std::tuple{parameters, out_reps[1], lazy_deopt_on_throw};
+    DCHECK_EQ(out_reps.size(), 1);
+    return std::tuple{parameters, out_reps[0], lazy_deopt_on_throw};
   }
 };
 
