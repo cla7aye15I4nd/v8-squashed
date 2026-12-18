@@ -859,6 +859,12 @@ class V8_EXPORT_PRIVATE CodeStubAssembler
         return UncheckedCast<A>(
             Word64Select(condition, true_value, false_value));
       }
+    } else if constexpr (std::is_convertible_v<TNode<A>, TNode<Smi>>) {
+      if (IsWordSelectSupported()) {
+        return UncheckedCast<A>(BitcastWordToTaggedSigned(WordSelect(
+            condition, BitcastTaggedToWordForTagAndSmiBits(true_value),
+            BitcastTaggedToWordForTagAndSmiBits(false_value))));
+      }
     }
     return Select<A>(
         condition, [=] { return true_value; }, [=] { return false_value; });
@@ -1500,7 +1506,7 @@ class V8_EXPORT_PRIVATE CodeStubAssembler
   // Load bit field 2 of a map.
   TNode<Int32T> LoadMapBitField2(TNode<Map> map);
   // Load bit field 3 of a map.
-  TNode<Uint32T> LoadMapBitField3(TNode<Map> map);
+  using CodeAssembler::LoadMapBitField3;
   // Load the instance type of a map.
   TNode<Uint16T> LoadMapInstanceType(TNode<Map> map);
   // Load the ElementsKind of a map.

@@ -2649,10 +2649,6 @@ TNode<Int32T> CodeStubAssembler::LoadMapBitField2(TNode<Map> map) {
       LoadObjectField<Uint8T>(map, offsetof(Map, bit_field2_)));
 }
 
-TNode<Uint32T> CodeStubAssembler::LoadMapBitField3(TNode<Map> map) {
-  return LoadObjectField<Uint32T>(map, offsetof(Map, bit_field3_));
-}
-
 TNode<Uint16T> CodeStubAssembler::LoadMapInstanceType(TNode<Map> map) {
   return LoadObjectField<Uint16T>(map, offsetof(Map, instance_type_));
 }
@@ -17697,10 +17693,10 @@ TNode<Boolean> CodeStubAssembler::Equal(TNode<Object> left, TNode<Object> right,
       {
         Label if_right_heapnumber(this), if_right_bigint(this),
             if_right_string(this), if_right_boolean(this);
-        CombineFeedback(var_type_feedback, CompareOperationFeedback::kBigInt);
 
-        GotoIf(IsHeapNumberMap(right_map), &if_right_heapnumber);
         GotoIf(IsBigIntInstanceType(right_type), &if_right_bigint);
+        OverwriteFeedback(var_type_feedback, CompareOperationFeedback::kAny);
+        GotoIf(IsHeapNumberMap(right_map), &if_right_heapnumber);
         GotoIf(IsStringInstanceType(right_type), &if_right_string);
         GotoIf(IsBooleanMap(right_map), &if_right_boolean);
         Branch(IsJSReceiverInstanceType(right_type), &use_symmetry,
@@ -17708,9 +17704,6 @@ TNode<Boolean> CodeStubAssembler::Equal(TNode<Object> left, TNode<Object> right,
 
         BIND(&if_right_heapnumber);
         {
-          CombineFeedback(var_type_feedback, CompareOperationFeedback::kNumber);
-          // OverwriteFeedback(var_type_feedback,
-          // CompareOperationFeedback::kAny);
           result = CAST(CallRuntime(Runtime::kBigIntEqualToNumber,
                                     NoContextConstant(), left, right));
           Goto(&end);
@@ -17723,8 +17716,8 @@ TNode<Boolean> CodeStubAssembler::Equal(TNode<Object> left, TNode<Object> right,
             GotoIfLargeBigInt(CAST(left), &if_both_bigint);
             GotoIfLargeBigInt(CAST(right), &if_both_bigint);
 
-            OverwriteFeedback(var_type_feedback,
-                              CompareOperationFeedback::kBigInt64);
+            CombineFeedback(var_type_feedback,
+                            CompareOperationFeedback::kBigInt64);
             BigInt64Comparison(Operation::kEqual, left, right, &if_equal,
                                &if_notequal);
             BIND(&if_both_bigint);
@@ -17738,9 +17731,6 @@ TNode<Boolean> CodeStubAssembler::Equal(TNode<Object> left, TNode<Object> right,
 
         BIND(&if_right_string);
         {
-          // OverwriteFeedback(var_type_feedback,
-          // CompareOperationFeedback::kAny);
-          CombineFeedback(var_type_feedback, CompareOperationFeedback::kString);
           result = CAST(CallRuntime(Runtime::kBigIntEqualToString,
                                     NoContextConstant(), left, right));
           Goto(&end);
@@ -17748,10 +17738,6 @@ TNode<Boolean> CodeStubAssembler::Equal(TNode<Object> left, TNode<Object> right,
 
         BIND(&if_right_boolean);
         {
-          // OverwriteFeedback(var_type_feedback,
-          // CompareOperationFeedback::kAny);
-          CombineFeedback(var_type_feedback,
-                          CompareOperationFeedback::kBoolean);
           var_right =
               LoadObjectField(CAST(right), offsetof(Oddball, to_number_));
           Goto(&loop);

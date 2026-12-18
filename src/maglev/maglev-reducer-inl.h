@@ -18,9 +18,11 @@
 #include "src/builtins/builtins.h"
 #include "src/codegen/interface-descriptors.h"
 #include "src/common/scoped-modification.h"
+#include "src/compiler/access-info.h"
 #include "src/compiler/common-utils.h"
 #include "src/compiler/frame-states.h"
 #include "src/compiler/processed-feedback.h"
+#include "src/ic/handler-configuration.h"
 #include "src/maglev/maglev-cse.h"
 #include "src/maglev/maglev-ir-inl.h"
 #include "src/maglev/maglev-map-inference.h"
@@ -849,6 +851,12 @@ MaybeReduceResult MaglevReducer<BaseT>::TryGetConstantContextValue(
   if (!maybe_slot_value.has_value()) return {};
 
   compiler::ObjectRef slot_value = maybe_slot_value.value();
+  // The only reachable load from a NativeContext is the JSFunction callee of
+  // CallJSRuntime. Other slots (e.g. non-JSAny read-only roots) are only seen
+  // via a mismatched constant context in dead code.
+  if (context_ref->IsNativeContext() && !slot_value.IsJSFunction()) {
+    return BuildAbort(AbortReason::kUnreachable);
+  }
   if (assigned == kMaybeAssigned) {
     if (!slot_value.IsContextCell() || slot_value.IsUndefinedContextCell()) {
       return {};
@@ -874,7 +882,12 @@ MaybeReduceResult MaglevReducer<BaseT>::TryGetConstantContextValue(
         slot_value.IsUndefined()) {
       return {};
     }
-    DCHECK(!slot_value.IsContextCell());
+    if (slot_value.IsContextCell()) {
+      // An immutable context slot cannot hold a ContextCell on a reachable
+      // path, so this load must be in dead code (e.g. a mismatched constant
+      // context propagated after escape analysis).
+      return BuildAbort(AbortReason::kUnreachable);
+    }
   }
 
   return GetConstant(slot_value);
@@ -1558,8 +1571,8 @@ ReduceResult MaglevReducer<BaseT>::GetTaggedValue(
         return alternative.set_tagged(
             AddNewNodeNoInputConversion<UnsafeSmiTagInt32>({value}));
       }
-      return alternative.set_tagged(AddNewNodeNoInputConversion<Int32ToNumber>(
-          {value}, NumberConversionMode::kCanonicalizeSmi));
+      return alternative.set_tagged(
+          AddNewNodeNoInputConversion<Int32ToNumber>({value}));
     }
     case ValueRepresentation::kUint32: {
       if (NodeTypeIsSmi(node_info->type())) {
@@ -1575,8 +1588,7 @@ ReduceResult MaglevReducer<BaseT>::GetTaggedValue(
             AddNewNodeNoInputConversion<UnsafeSmiTagFloat64>({value}));
       }
       return alternative.set_tagged(
-          AddNewNodeNoInputConversion<Float64ToTagged>(
-              {value}, NumberConversionMode::kCanonicalizeSmi));
+          AddNewNodeNoInputConversion<Float64ToTagged>({value}));
     }
     case ValueRepresentation::kHoleyFloat64: {
       if (node_info->is_smi()) {
@@ -1584,8 +1596,7 @@ ReduceResult MaglevReducer<BaseT>::GetTaggedValue(
             AddNewNodeNoInputConversion<UnsafeSmiTagHoleyFloat64>({value}));
       }
       return alternative.set_tagged(
-          AddNewNodeNoInputConversion<HoleyFloat64ToTagged>(
-              {value}, NumberConversionMode::kCanonicalizeSmi));
+          AddNewNodeNoInputConversion<HoleyFloat64ToTagged>({value}));
     }
 
     case ValueRepresentation::kIntPtr:
@@ -2444,6 +2455,79 @@ MaybeReduceResult MaglevReducer<BaseT>::TryFoldCheckConstantMaps(
   // well.
 
   return {};
+}
+
+template <typename BaseT>
+MaybeReduceResult MaglevReducer<BaseT>::TryFoldCheckHomomorphicMap(
+    ValueNode* object, compiler::NameRef name, int handler_value) {
+  NodeType object_type = GetType(object);
+  if (IsEmptyNodeType(object_type)) {
+    return BuildAbort(AbortReason::kUnreachable);
+  }
+  if (!NodeTypeCanBe(object_type, NodeType::kJSReceiver)) {
+    return EmitUnconditionalDeopt(DeoptimizeReason::kWrongMap);
+  }
+  if (!NodeTypeIs(object_type, NodeType::kAnyHeapObject)) {
+    return {};
+  }
+
+  MapInference<MaglevReducer<BaseT>> inference(
+      this, object, MapInference<MaglevReducer<BaseT>>::kOnlyFresh);
+  auto possible_maps = inference.TryGetPossibleMaps();
+  if (!possible_maps) return {};
+  if (possible_maps->is_empty()) {
+    return EmitUnconditionalDeopt(DeoptimizeReason::kWrongMap);
+  }
+
+  bool is_inobject = LoadHandler::IsInobjectBits::decode(handler_value);
+  bool is_double = LoadHandler::IsDoubleBits::decode(handler_value);
+  int offset_in_words =
+      LoadHandler::StorageOffsetInWordsBits::decode(handler_value);
+
+  bool any_could_match = false;
+  bool all_match = true;
+  for (compiler::MapRef map : *possible_maps) {
+    if (map.is_deprecated() ||
+        map.instance_type() == JS_SPECIAL_API_OBJECT_TYPE) {
+      // An API object with only an indexed interceptor may still hit the
+      // WeakHomomorphicFixedArray cache at runtime; keep the check to avoid a
+      // deopt loop.
+      return {};
+    }
+    if (map.instance_type() <= LAST_SPECIAL_RECEIVER_TYPE ||
+        map.is_dictionary_map()) {
+      all_match = false;
+      continue;
+    }
+    compiler::PropertyAccessInfo info =
+        broker()->GetPropertyAccessInfo(map, name, compiler::AccessMode::kLoad);
+    // Keep the runtime check for invalid or unmodeled access kinds so newly
+    // added PropertyAccessInfo kinds cannot trigger an unconditional deopt.
+    if (!info.IsDataField() && !info.IsFastDataConstant()) {
+      return {};
+    }
+    if (info.holder().has_value() ||
+        info.field_index().is_inobject() != is_inobject ||
+        info.field_index().offset_in_words() != offset_in_words) {
+      all_match = false;
+      continue;
+    }
+    if (info.field_representation().IsDouble() != is_double) {
+      return {};
+    }
+    any_could_match = true;
+  }
+
+  if (!any_could_match) {
+    return EmitUnconditionalDeopt(DeoptimizeReason::kWrongMap);
+  }
+  if (!all_match) return {};
+
+  // No field dependencies are needed: the subsequent load is an untyped
+  // LoadTaggedField, location and offset are fixed per map, non-double fields
+  // cannot generalize to Double in place (Smi -> Double deprecates the map),
+  // and the is_double path guards Double -> Tagged with a HeapNumber check.
+  return ReduceResult::Done();
 }
 
 template <typename BaseT>
@@ -6625,13 +6709,7 @@ ReduceResult MaglevReducer<BaseT>::GetSmiValue(
   auto& alternative = node_info->alternative();
 
   if (ValueNode* alt = alternative.tagged()) {
-#ifdef DEBUG
-    if (HoleyFloat64ToTagged* conversion_node =
-            alt->TryCast<HoleyFloat64ToTagged>()) {
-      DCHECK_EQ(conversion_node->conversion_mode(),
-                NumberConversionMode::kCanonicalizeSmi);
-    }
-#endif  // DEBUG
+    DCHECK_IMPLIES(alt->is_conversion(), !alt->is_tagged_pointer());
     return BuildCheckSmi(alt);
   }
 
@@ -7495,10 +7573,10 @@ ReduceResult MaglevReducer<BaseT>::BuildCheckRegExpLastIndex(
   MaybeReduceResult known_last_index =
       TryReuseKnownPropertyLoad(regexp, broker()->lastIndex_string());
   // Fast RegExp builtins re-read `lastIndex` from memory and require the field
-  // itself to hold a Smi, whereas a tagged SSA value (e.g. a Phi later untagged
-  // with kCanonicalizeSmi) can pass a numeric Smi check while memory holds a
-  // non-canonical HeapNumber(0.0). Only reuse cached values guaranteed to have
-  // been stored Smi-canonicalized.
+  // itself to hold a Smi, whereas a tagged SSA value (e.g. a Phi later
+  // untagged and retagged with Smi canonicalization) can pass a numeric Smi
+  // check while memory holds a non-canonical HeapNumber(0.0). Only reuse cached
+  // values guaranteed to have been stored Smi-canonicalized.
   // TODO(496266449): Revisit once `kTagged` is split into `kTaggedSigned` and
   // `kTaggedPointer`.
   if (known_last_index.IsDoneWithValue() &&

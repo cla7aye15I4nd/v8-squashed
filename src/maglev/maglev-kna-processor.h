@@ -587,15 +587,8 @@ class RecomputeKnownNodeAspectsProcessor {
   // alternative of its input, so a later tagging use can reuse it.
   template <typename NodeT>
   void RegisterTaggedAlternative(NodeT* tagged) {
-    if constexpr (requires { tagged->conversion_mode(); }) {
-      // GetTaggedValue only creates Smi-canonicalizing taggings, so a
-      // kForceHeapNumber tagging must not become the tagged alternative.
-      // TODO(b/496266449): This might need revisiting if we encode Sminess in
-      // the representation rather than in the type.
-      if (tagged->conversion_mode() == NumberConversionMode::kForceHeapNumber) {
-        return;
-      }
-    }
+    static_assert(NodeT::kProperties.value_representation() !=
+                  ValueRepresentation::kTaggedPointer);
     // Like in GetTaggedValue, an existing tagged alternative is kept, even if
     // the input later gets a Smi type and an UnsafeSmiTag would be possible.
     NodeInfo* info = GetOrCreateInfoFor(tagged->input_node(0));
@@ -604,6 +597,12 @@ class RecomputeKnownNodeAspectsProcessor {
     }
   }
 
+// Int32ToHeapNumber, Float64ToHeapNumber, and
+// HoleyFloat64ToHeapNumberOrUndefined are intentionally omitted because
+// GetTaggedValue / GetSmiValue assume alternative().tagged() is
+// Smi-canonicalizing.
+// TODO(496266449): Cache kTaggedPointer conversions once alternative() tracks
+// them separately.
 #define PROCESS_TAGGING_CONV(Node)        \
   ProcessResult ProcessNode(Node* node) { \
     RegisterTaggedAlternative(node);      \
@@ -634,6 +633,14 @@ class RecomputeKnownNodeAspectsProcessor {
 
   ProcessResult ProcessNode(CheckMapsWithAlreadyLoadedMap* node) {
     return RecordMaps(node->ReceiverInput().node(), node->maps());
+  }
+
+  ProcessResult ProcessNode(CheckHomomorphicMap* node) {
+    // Homomorphic IC caches reject Smis and all instance types <=
+    // LAST_SPECIAL_RECEIVER_TYPE, so a passing check guarantees a JSReceiver.
+    static_assert(FIRST_JS_RECEIVER_TYPE <= LAST_SPECIAL_RECEIVER_TYPE);
+    static_assert(LAST_JS_RECEIVER_TYPE == LAST_HEAP_OBJECT_TYPE);
+    return RecordType(node->ObjectInput().node(), NodeType::kJSReceiver);
   }
 
   ProcessResult ProcessNode(StoreMap* node) {

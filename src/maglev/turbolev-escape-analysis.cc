@@ -62,6 +62,7 @@ base::SmallVector<compiler::MapRef, 8> EscapeAnalysisData::GetMaps(
     // Phis could be self-referencing / mutually recursive, so we need to avoid
     // infinite loops that could be caused by visiting multiple times the same
     // node.
+    node = node->UnwrapAliases();
     if (seen.contains(node)) return;
     seen.insert(node);
     worklist.push_back(node);
@@ -95,7 +96,7 @@ ValueNode* EscapeAnalysisData::ResolveBase(ValueNode* node,
                                            int predecessor_index) {
   auto resolve_load = [&](ValueNode* load, ValueNode* base, int offset) {
     auto it = loaded_values.find(load);
-    if (it != loaded_values.end()) return it->second;
+    if (it != loaded_values.end()) return it->second->UnwrapAliases();
     return ResolveLoadBase(base, offset, load, predecessor_index);
   };
   switch (node->opcode()) {
@@ -925,6 +926,20 @@ class FieldValuesTracker : public CandidateAnalyzer {
                          bool is_loop_fixpoint_check = false) {
     TRACE("> CreateSnapshotFor " << BLOCK_ID(block));
     DCHECK(field_values().IsSealed());
+    if (block->is_loop() && block->predecessor_count() == 1) {
+      // A loop header with a single predecessor has no forward entry edge; its
+      // only predecessor is the backedge (a resumable loop reachable only via a
+      // resume edge, or an unreachable loop). Start from an empty snapshot on
+      // every visit instead of adopting the backedge snapshot on a revisit,
+      // which would leak allocations and field values defined in the loop body
+      // into the header without dominating it.
+      DCHECK(block->state()->is_resumable_loop() || block->IsUnreachable());
+      DCHECK_EQ(block->predecessor_at(0), block->backedge_predecessor());
+      DCHECK(!new_phis().contains(block));
+      data_.merged_predecessor_count = 0;
+      field_values().StartNewSnapshot({});
+      return false;
+    }
     base::SmallVector<Snapshot, 4> predecessors_snapshots;
     block->ForEachPredecessor([&](BasicBlock* pred) {
       MaybeSnapshot pred_snapshot = block_snapshots_[pred];
@@ -948,13 +963,24 @@ class FieldValuesTracker : public CandidateAnalyzer {
     }
 
     bool need_revisit = false;
+    base::SmallVector<ValueNode*, 4> predecessors;
     auto merge_field_values =
         [&](Key key,
-            base::Vector<ValueNode* const> predecessors) -> ValueNode* {
+            base::Vector<ValueNode* const> raw_predecessors) -> ValueNode* {
       DCHECK_NOT_NULL(key.data().base);
       if (data_.HasEscaped(key.data().base)) {
         // No need to bother introducing phis since this allocation has escaped.
         return nullptr;
+      }
+
+      // StartNewSnapshot passes raw entries from predecessor snapshots without
+      // going through GetFieldValue(); unwrap aliases up front so dropped loop
+      // phis (Identity, which has ValueRepresentation::kNone) don't leak in.
+      predecessors.resize(raw_predecessors.size());
+      for (size_t i = 0; i < raw_predecessors.size(); i++) {
+        predecessors[i] = raw_predecessors[i]
+                              ? raw_predecessors[i]->UnwrapAliases()
+                              : nullptr;
       }
 
       bool all_predecessors_equal = true;
@@ -991,9 +1017,9 @@ class FieldValuesTracker : public CandidateAnalyzer {
             // is no need to trigger a loop revisit in such a case, since loop
             // phis are anyways treated as opaque (which means that replacing a
             // Phi with a non-phi doesn't invalidate any previous decisions).
-            // Also note that {phi} will not be added to the graph, but that's
-            // fine: the MaglevGraphOptimizer that runs after this phase will
-            // take care of rewiring the users to bypass this Identity.
+            // Also note that {phi} will not be added to the graph, so
+            // Elider::PostProcessBasicBlock unwraps phi inputs before inserting
+            // them, and GetFieldValue / CreateSnapshotFor unwrap snapshots.
             phi->OverwriteWithIdentityTo(predecessors[0]);
             break;
           }
@@ -1002,7 +1028,7 @@ class FieldValuesTracker : public CandidateAnalyzer {
       }
 
       for (ValueNode* pred : predecessors) {
-        if (pred->UnwrapAliases()->Is<TrustedConstant>()) {
+        if (pred->Is<TrustedConstant>()) {
           // A TrustedConstant is Tagged in Maglev but an uncompressed WordPtr
           // in Turboshaft, so it must not flow into a Phi. A dead branch can
           // store a tagged value at the offset of a trusted pointer field.
@@ -1067,9 +1093,10 @@ class FieldValuesTracker : public CandidateAnalyzer {
         bool any_input_changed = false;
         for (int i = 0; i < phi->input_count(); i++) {
           if (phi->input_node(i) != predecessors[i]) {
-            DCHECK(!is_loop_fixpoint_check);
+            // Unwrapping a collapsed Identity isn't a semantic input change.
+            any_input_changed |=
+                phi->input_node(i)->UnwrapAliases() != predecessors[i];
             phi->change_input(i, predecessors[i]);
-            any_input_changed = true;
           }
         }
         DCHECK_IMPLIES(is_loop_fixpoint_check, !any_input_changed);
@@ -1601,6 +1628,12 @@ class Elider {
       TRACE("> Inserting new phis");
       DCHECK(block->has_state());
       for (auto& [phi, key] : *data_.new_phis.at(block)) {
+        // A referenced loop phi may have been overwritten with an off-graph
+        // Identity in FieldValuesTracker::CreateSnapshotFor without revisiting
+        // the loop. Unwrap aliases so the graph never references it.
+        for (int i = 0; i < phi->input_count(); i++) {
+          phi->change_input(i, phi->input_node(i)->UnwrapAliases());
+        }
         block->AddPhi(phi);
       }
     }
