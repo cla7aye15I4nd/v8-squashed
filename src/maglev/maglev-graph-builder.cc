@@ -206,9 +206,10 @@ NodeType NodeTypeFromAccessInfo(compiler::JSHeapBroker* broker,
 void MaglevGraphBuilder::MinimizeContextChainDepth(
     ValueNode** context, size_t* depth, ContextScopeInfo* scope_info) {
   while (*depth > 0) {
-    ValueNode* parent_context = reducer_.TryGetParentContext(*context);
-    if (parent_context == nullptr) return;
-    *context = parent_context;
+    MaybeReduceResult parent_context = reducer_.TryGetParentContext(*context);
+    if (parent_context.IsFail()) return;
+    CHECK(parent_context.IsDoneWithValue());
+    *context = parent_context.value();
     (*depth)--;
     *scope_info = scope_info->OuterScopeInfo(broker());
   }
@@ -6482,11 +6483,13 @@ MaybeReduceResult MaglevGraphBuilder::TryBuildProxyPropertyAccess(
       BuildCheckMaps(proxy_handler, base::VectorOf({expected_handler_map})));
 
   // 3. Emit the inlined load of the trap method from the proxy handler.
-  handler_access_info.RecordDependencies(broker()->dependencies());
-
   MaybeReduceResult maybe_trap =
-      TryBuildPropertyLoad(proxy_handler, proxy_handler, trap_name,
-                           handler_access_info, feedback_source);
+      TryReuseKnownPropertyLoad(proxy_handler, trap_name);
+  if (!maybe_trap.IsDone()) {
+    handler_access_info.RecordDependencies(broker()->dependencies());
+    maybe_trap = TryBuildPropertyLoad(proxy_handler, proxy_handler, trap_name,
+                                      handler_access_info, feedback_source);
+  }
   RETURN_IF_ABORT(maybe_trap);
   if (!maybe_trap.IsDone()) {
     return build_generic_access();
@@ -11600,11 +11603,12 @@ ReduceResult MaglevGraphBuilder::BuildCallKnownJSFunction(
   ValueNode* tagged_new_target;
   GET_VALUE(tagged_new_target, GetTaggedValue(new_target));
 
-  // Reducible builtins get a CallKnownBuiltin marker node so the optimizer
-  // can attempt reduction post-inlining. If reduction never fires, the node
-  // codegens as a normal JS builtin call (same as the HasBuiltinId branch
-  // of CallKnownJSFunction). Wasm wrappers don't have a Builtin id so they
-  // never take this path.
+  // Builtins reducible by MaglevReducer get a CallKnownBuiltin marker node so
+  // the optimizer can attempt reduction post-inlining (builder-only builtins
+  // cannot be reduced there and would carry an unused EagerDeoptInfo). If
+  // reduction never fires, the node codegens as a normal JS builtin call (same
+  // as the builtin branch of CallKnownJSFunction). Wasm wrappers don't have a
+  // Builtin id so they never take this path.
   if (shared.HasBuiltinId() && IsReducibleBuiltin(shared.builtin_id())) {
     size_t input_count = args.count() + CallKnownBuiltin::kFixedInputCount;
     return AddNewNode<CallKnownBuiltin>(
@@ -15601,14 +15605,9 @@ MaglevGraphBuilder::BranchResult MaglevGraphBuilder::BuildBranchIfRootConstant(
     builder.SwapTargets();
   }
 
-  if (RootConstant* constant = node->TryCast<RootConstant>()) {
-    return builder.FromBool(constant->index() == root_index);
-  }
-
-  if (root_index == RootIndex::kUndefinedValue) {
-    if (HeapConstant* constant = node->TryCast<HeapConstant>()) {
-      return builder.FromBool(constant->object().IsUndefined());
-    }
+  if (std::optional<bool> result =
+          reducer_.TryFoldReferenceEqual(node, root_index)) {
+    return builder.FromBool(*result);
   }
 
   if (root_index != RootIndex::kTrueValue &&

@@ -1790,6 +1790,7 @@ DEFINE_NEG_IMPLICATION(turbofan && !turbolev, array_destructure_bytecode)
 DEFINE_BOOL(turbolev_regexp_quick_check, false,
             "reject regexp mismatches with an inline quick check in front of "
             "calls to the fast regexp builtins")
+DEFINE_WEAK_IMPLICATION(future, turbolev_regexp_quick_check)
 
 DEFINE_DEVELOPER_FLAG(print_turbolev_frontend,
                       "print Turbolev frontend (Maglev graphs)")
@@ -1803,7 +1804,6 @@ DEFINE_EXPERIMENTAL_FEATURE(
     turbolev_future,
     "enable Turbolev features that we want to ship in the not-too-far future")
 DEFINE_IMPLICATION(turbolev_future, turbolev)
-DEFINE_WEAK_IMPLICATION(turbolev_future, turbolev_regexp_quick_check)
 DEFINE_NEG_IMPLICATION(turbofan && !turbolev, forin_enumerator_holder)
 
 #if TAGGED_SIZE_8_BYTES
@@ -2452,6 +2452,11 @@ DEFINE_NEG_IMPLICATION(wasm_jitless_if_available_for_testing, turbolev)
 DEFINE_BOOL_READONLY(drumbrake_exnref, false, "")
 #endif  // V8_ENABLE_DRUMBRAKE
 
+// Disallow Wasm code generation in jitless mode unless DrumBrake
+// (--wasm-jitless) is enabled. Must come after all implications setting
+// `wasm_jitless`.
+DEFINE_IMPLICATION(jitless && !wasm_jitless, disallow_wasm_codegen)
+
 DEFINE_BOOL(wasm_allow_mixed_eh_for_testing, false,
             "Allow legacy exception handling instructions to be used with new "
             "exception handling or other new wasm features in the same module")
@@ -3090,6 +3095,8 @@ DEFINE_BOOL(experimental_stack_trace_frames, false,
             "enable experimental frames (API/Builtins) and stack trace layout")
 DEFINE_BOOL(disallow_code_generation_from_strings, false,
             "disallow eval and friends")
+DEFINE_BOOL(disallow_wasm_codegen, false,
+            "disallow WebAssembly code generation")
 DEFINE_BOOL(expose_async_hooks, false, "expose async_hooks object")
 DEFINE_STRING(expose_cputracemark_as, nullptr,
               "expose cputracemark extension under the specified name")
@@ -3461,6 +3468,19 @@ DEFINE_BOOL(experimental_flush_embedded_blob_icache, true,
 DEFINE_BOOL(short_builtin_calls, V8_SHORT_BUILTIN_CALLS_BOOL,
             "Put embedded builtins code into the code range for shorter "
             "builtin calls/jumps if system has >=4GB memory")
+DEFINE_BOOL(random_reshuffle_builtins, false,
+            "Randomly reshuffle remapped embedded builtins in the code range")
+DEFINE_UINT(random_reshuffle_builtins_seed, 0,
+            "Seed for randomly reshuffling remapped embedded builtins "
+            "(0, the default, falls back to --random-seed if non-zero, "
+            "otherwise uses system random)")
+#ifdef V8_ENABLE_BUILTINS_RESHUFFLING
+DEFINE_NEG_NEG_IMPLICATION(short_builtin_calls, random_reshuffle_builtins)
+DEFINE_NEG_NEG_IMPLICATION(text_is_readable, random_reshuffle_builtins)
+#else
+DEFINE_GENERIC_IMPLICATION(v8_flags.random_reshuffle_builtins,
+                           v8_flags.random_reshuffle_builtins.Overwrite(false))
+#endif  // V8_ENABLE_BUILTINS_RESHUFFLING
 DEFINE_DEVELOPER_FLAG(trace_code_range_allocation,
                       "Trace code range allocation process.")
 

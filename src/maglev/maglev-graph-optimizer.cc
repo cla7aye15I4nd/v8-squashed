@@ -573,9 +573,9 @@ void MaglevGraphOptimizer::RecordBoundsCheckRefinement(
   block_range_refinements_.insert_or_assign(index, refined);
 }
 
-bool MaglevGraphOptimizer::IsRangeLessEqual(ValueNode* lhs, ValueNode* rhs) {
+bool MaglevGraphOptimizer::IsRangeLessThan(ValueNode* lhs, ValueNode* rhs) {
   if (!ranges_) return false;
-  return ranges_->IsLessEqualConstraint(reducer_.current_block(), lhs, rhs);
+  return ranges_->IsLessThanConstraint(reducer_.current_block(), lhs, rhs);
 }
 
 ProcessResult MaglevGraphOptimizer::OverwriteWith(Opcode opcode) {
@@ -1077,7 +1077,7 @@ ProcessResult MaglevGraphOptimizer::VisitCheckInt32Condition(
       return RemoveCheckOrDeopt(result.value(), node->deoptimize_reason());
     }
     if (node->condition() == AssertCondition::kUnsignedLessThan &&
-        r1->IsUint32() && r2->IsUint32() && IsRangeLessEqual(lhs, rhs)) {
+        r1->IsUint32() && r2->IsUint32() && IsRangeLessThan(lhs, rhs)) {
       return RemoveCurrentNode();
     }
   }
@@ -1685,7 +1685,7 @@ ProcessResult MaglevGraphOptimizer::VisitCall(Call* node,
   ValueNode* new_target = reducer_.GetRootConstant(RootIndex::kUndefinedValue);
   if (shared.HasBuiltinId()) {
     Builtin builtin_id = shared.builtin_id();
-    if (MaglevGraphBuilder::IsReducibleBuiltin(builtin_id)) {
+    if (IsReducibleBuiltin(builtin_id)) {
       CallArguments args(node);
       MaybeReduceResult reduction =
           reducer_.TryReduceBuiltin(builtin_id, node->ContextInput().node(),
@@ -1886,6 +1886,7 @@ ProcessResult MaglevGraphOptimizer::VisitCallKnownJSFunction(
 
 ProcessResult MaglevGraphOptimizer::VisitCallKnownBuiltin(
     CallKnownBuiltin* node, const ProcessingState& state) {
+  DCHECK(IsReducibleBuiltin(node->builtin_id()));
   ValueNode* target = node->TargetInput().node();
   auto target_function = reducer_.TryGetConstant<JSFunction>(target);
   if (!target_function.has_value()) return ProcessResult::kContinue;
@@ -3199,7 +3200,7 @@ ProcessResult MaglevGraphOptimizer::VisitUpdateJSArrayLength(
       }
     }
     if (r_index->IsUint32() && r_length->IsUint32() &&
-        IsRangeLessEqual(index, length)) {
+        IsRangeLessThan(index, length)) {
       return ReplaceWith(length);
     }
   }
@@ -3281,8 +3282,8 @@ ProcessResult MaglevGraphOptimizer::VisitInt32Min(
   ValueNode* lhs = node->LeftInput().node();
   ValueNode* rhs = node->RightInput().node();
   REPLACE_AND_RETURN_IF_DONE(reducer_.TryFoldInt32Min(lhs, rhs));
-  if (IsRangeLessEqual(lhs, rhs)) return ReplaceWith(lhs);
-  if (IsRangeLessEqual(rhs, lhs)) return ReplaceWith(rhs);
+  if (IsRangeLessThan(lhs, rhs)) return ReplaceWith(lhs);
+  if (IsRangeLessThan(rhs, lhs)) return ReplaceWith(rhs);
   if (auto lhs_range = GetRange(lhs)) {
     if (auto rhs_range = GetRange(rhs)) {
       if (*lhs_range <= *rhs_range) return ReplaceWith(lhs);
@@ -3297,8 +3298,8 @@ ProcessResult MaglevGraphOptimizer::VisitInt32Max(
   ValueNode* lhs = node->LeftInput().node();
   ValueNode* rhs = node->RightInput().node();
   REPLACE_AND_RETURN_IF_DONE(reducer_.TryFoldInt32Max(lhs, rhs));
-  if (IsRangeLessEqual(lhs, rhs)) return ReplaceWith(rhs);
-  if (IsRangeLessEqual(rhs, lhs)) return ReplaceWith(lhs);
+  if (IsRangeLessThan(lhs, rhs)) return ReplaceWith(rhs);
+  if (IsRangeLessThan(rhs, lhs)) return ReplaceWith(lhs);
   if (auto lhs_range = GetRange(lhs)) {
     if (auto rhs_range = GetRange(rhs)) {
       if (*lhs_range <= *rhs_range) return ReplaceWith(rhs);
@@ -3930,7 +3931,8 @@ ProcessResult MaglevGraphOptimizer::VisitStringSubstring(
 
 ProcessResult MaglevGraphOptimizer::VisitObjectIsArray(
     ObjectIsArray* node, const ProcessingState& state) {
-  // TODO(b/424157317): Optimize.
+  REPLACE_AND_RETURN_IF_DONE(
+      reducer_.TryFoldObjectIsArray(node->ValueInput().node()));
   return ProcessResult::kContinue;
 }
 
@@ -3996,9 +3998,9 @@ ProcessResult MaglevGraphOptimizer::VisitBranchIfSmi(
 ProcessResult MaglevGraphOptimizer::VisitBranchIfRootConstant(
     BranchIfRootConstant* node, const ProcessingState& state) {
   ValueNode* input = node->input_node(0);
-  if (input->Is<RootConstant>()) {
-    bool match = input->Cast<RootConstant>()->index() == node->root_index();
-    FoldBranch(state.block(), node, match);
+  if (std::optional<bool> result =
+          reducer_.TryFoldReferenceEqual(input, node->root_index())) {
+    FoldBranch(state.block(), node, *result);
     return ProcessResult::kRevisit;
   }
   if (node->root_index() == RootIndex::kTrueValue ||
@@ -4240,10 +4242,9 @@ ProcessResult MaglevGraphOptimizer::VisitBranchIfFloat64IsNan(
 
 ProcessResult MaglevGraphOptimizer::VisitBranchIfReferenceEqual(
     BranchIfReferenceEqual* node, const ProcessingState& state) {
-  ValueNode* left = node->input_node(0);
-  ValueNode* right = node->input_node(1);
-  if (left == right) {
-    FoldBranch(state.block(), node, true);
+  if (std::optional<bool> result = reducer_.TryFoldReferenceEqual(
+          node->input_node(0), node->input_node(1))) {
+    FoldBranch(state.block(), node, *result);
     return ProcessResult::kRevisit;
   }
   return ProcessResult::kContinue;

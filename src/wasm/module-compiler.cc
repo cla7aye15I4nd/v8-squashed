@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <queue>
 #include <sstream>
@@ -1765,7 +1766,7 @@ void PublishDetectedFeatures(WasmDetectedFeatures detected_features,
   FOREACH_WASM_NON_FLAG_FEATURE(CHECK_USE_COUNTER)
 #undef CHECK_USE_COUNTER
 
-  static constexpr size_t kMaxFeatures = arraysize(kUseCounters) + 1;
+  static constexpr size_t kMaxFeatures = std::size(kUseCounters) + 1;
   base::SmallVector<Feature, kMaxFeatures> use_counter_features;
   if (is_initial_compilation) {
     // Always set the WasmModuleCompilation feature as a baseline for the other
@@ -2410,7 +2411,7 @@ AsyncCompileJob::AsyncCompileJob(
       compilation_id_(compilation_id) {
   TRACE_EVENT(TRACE_DISABLED_BY_DEFAULT("v8.wasm.detailed"),
               "wasm.AsyncCompileJob");
-  CHECK(!v8_flags.jitless || v8_flags.wasm_jitless);
+  CHECK(!v8_flags.disallow_wasm_codegen);
 }
 
 void AsyncCompileJob::InitializeIsolateSpecificInfo(Isolate* isolate) {

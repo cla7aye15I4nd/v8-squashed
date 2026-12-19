@@ -5,6 +5,7 @@
 #ifndef V8_CODEGEN_INTERFACE_DESCRIPTORS_H_
 #define V8_CODEGEN_INTERFACE_DESCRIPTORS_H_
 
+#include <iterator>
 #include <memory>
 
 #include "src/base/logging.h"
@@ -747,9 +748,9 @@ constexpr EmptyDoubleRegisterArray DoubleRegisterArray() { return {}; }
   static constexpr MachineType kMachineTypes[] = {__VA_ARGS__};               \
   static void InitializeTypes(CallInterfaceDescriptorData* data) {            \
     static_assert(                                                            \
-        kReturnCount + kParameterCount == arraysize(kMachineTypes),           \
+        kReturnCount + kParameterCount == std::size(kMachineTypes),           \
         "Parameter names definition is not consistent with parameter types"); \
-    data->InitializeTypes(kMachineTypes, arraysize(kMachineTypes));           \
+    data->InitializeTypes(kMachineTypes, std::size(kMachineTypes));           \
   }
 
 #define DEFINE_PARAMETER_TYPES(...)                                       \
@@ -982,9 +983,11 @@ class WasmFXResumeThrowRefDescriptor final
 
 class WasmFXSuspendDescriptor final
     : public StaticCallInterfaceDescriptor<WasmFXSuspendDescriptor> {
+ public:
   INTERNAL_DESCRIPTOR()
   SANDBOXING_MODE(kSandboxed)
-  DEFINE_RESULT_AND_PARAMETERS(1, kTagIndex, kContinuation, kArgBuffer)
+  DEFINE_RESULT_AND_PARAMETERS_NO_CONTEXT(1, kTagIndex, kContinuation,
+                                          kArgBuffer)
   DEFINE_RESULT_AND_PARAMETER_TYPES(
       MachineType::IntPtr(),         // Result: arg buffer
       MachineType::IntPtr(),         // Param 0: tag index.
@@ -995,6 +998,11 @@ class WasmFXSuspendDescriptor final
   static constexpr bool kNoStackScan = true;
   static constexpr int kMaxRegisterParams = 3;
   static constexpr inline auto registers();
+#if V8_TARGET_ARCH_X64
+  // Frameless x64 WasmFXSuspend receives the caller's resume label in a
+  // C-callee-saved register disjoint from all parameter and C-arg registers.
+  static constexpr inline Register ResumePCRegister();
+#endif  // V8_TARGET_ARCH_X64
 };
 
 class WasmFXSwitchDescriptor final

@@ -5,6 +5,7 @@
 #include "src/codegen/x64/assembler-x64.h"
 
 #include <cstring>
+#include <iterator>
 
 #include "src/utils/utils.h"
 
@@ -78,7 +79,7 @@ bool OSHasAVXSupport() {
   // Mac OS X up to 10.9 has a bug where AVX transitions were indeed being
   // caused by ISRs, so we detect that here and disable AVX in that case.
   char buffer[128];
-  size_t buffer_size = arraysize(buffer);
+  size_t buffer_size = std::size(buffer);
   int ctl_name[] = {CTL_KERN, KERN_OSRELEASE};
   if (sysctl(ctl_name, 2, buffer, &buffer_size, nullptr, 0) != 0) {
     FATAL("V8 failed to get kernel version");
@@ -4992,8 +4993,8 @@ void Assembler::emit_cmov(Condition cc, Register ndd, Register reg, Register rm,
   EnsureSpace ensure_space(this);
   VexW w = (size == kInt64Size) ? kW1 : kW0;
   SIMDPrefix pp = (size == kInt16Size) ? k66 : kNoPrefix;
-  emit_legacy_extended_evex_prefix(ndd, reg, rm, pp, w, kNoFlagUpdate,
-                                   kOldDataDest);
+  emit_legacy_extended_evex_prefix(ndd, reg, rm, pp, w, kFlagUpdate,
+                                   kNewDataDest);
   emit(0x40 + cc);
   emit_modrm(reg, rm);
 }
@@ -5003,8 +5004,8 @@ void Assembler::emit_cmov(Condition cc, Register ndd, Register reg, Operand rm,
   EnsureSpace ensure_space(this);
   VexW w = (size == kInt64Size) ? kW1 : kW0;
   SIMDPrefix pp = (size == kInt16Size) ? k66 : kNoPrefix;
-  emit_legacy_extended_evex_prefix(ndd, reg, rm, pp, w, kNoFlagUpdate,
-                                   kOldDataDest);
+  emit_legacy_extended_evex_prefix(ndd, reg, rm, pp, w, kFlagUpdate,
+                                   kNewDataDest);
   emit(0x40 + cc);
   emit_operand(reg, rm);
 }
@@ -5034,7 +5035,7 @@ void Assembler::emit_cfcmov(Condition cc, Operand rm, Register reg, int size) {
   VexW w = (size == kInt64Size) ? kW1 : kW0;
   SIMDPrefix pp = (size == kInt16Size) ? k66 : kNoPrefix;
   emit_legacy_extended_evex_prefix(rax /*place holder*/, reg, rm, pp, w,
-                                   kFlagUpdate, kNewDataDest);
+                                   kNoFlagUpdate, kOldDataDest);
   emit(0x40 + cc);
   emit_operand(reg, rm);
 }

@@ -1005,6 +1005,7 @@ class MaglevReducer {
   MaybeReduceResult TryFoldCheckHomomorphicMap(ValueNode* object,
                                                compiler::NameRef name,
                                                int handler_value);
+  MaybeReduceResult TryFoldObjectIsArray(ValueNode* node);
   MaybeReduceResult TryFoldTestUndetectable(ValueNode* value);
   template <bool flip>
   MaybeReduceResult TryFoldToBoolean(ValueNode* value);
@@ -1232,7 +1233,7 @@ class MaglevReducer {
 
   MaybeAssignedFlag GetContextMaybeAssigned(compiler::ScopeInfoRef scope_info,
                                             int index, VariableMode* mode);
-  ValueNode* TryGetParentContext(ValueNode* node);
+  MaybeReduceResult TryGetParentContext(ValueNode* node);
   MaybeReduceResult TryGetConstantContextValue(
       ValueNode* context, int offset, MaybeAssignedFlag assigned,
       VariableMode mode = VariableMode::kVar);
@@ -1880,6 +1881,10 @@ class MaglevReducer {
                                                      double cst_right);
   bool TryFoldFloat64CompareOperation(Operation op, double left, double right);
 
+  std::optional<bool> TryFoldReferenceEqual(ValueNode* lhs,
+                                            RootIndex rhs_index);
+  std::optional<bool> TryFoldReferenceEqual(ValueNode* lhs, ValueNode* rhs);
+
   template <Operation kOperation>
   MaybeReduceResult TryFoldFloat64UnaryOperationForToNumber(
       NodeType assumed_input_type, ValueNode* value);
@@ -2162,6 +2167,19 @@ class MaglevReducer {
   // of recording a separate top-level pending splice.
   Subgraph<BaseT>* active_subgraph_ = nullptr;
 };
+
+// Returns true iff MaglevReducer::TryReduceBuiltin handles {builtin} (i.e. it
+// can also be reduced post-inlining by MaglevGraphOptimizer).
+constexpr bool IsReducibleBuiltin(Builtin builtin) {
+  switch (builtin) {
+#define CASE(Name, ...) case Builtin::k##Name:
+    MAGLEV_REDUCER_BUILTIN(CASE)
+#undef CASE
+    return true;
+    default:
+      return false;
+  }
+}
 
 template <typename DerivedT, typename BaseT>
 class SubgraphBase {

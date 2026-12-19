@@ -6,6 +6,7 @@
 
 #include <cinttypes>
 #include <cstring>
+#include <iterator>
 #include <optional>
 
 #include "include/v8-function.h"
@@ -178,7 +179,7 @@ class WasmModuleCompilation::Impl {
  public:
   Impl(WasmEnabledFeatures enabled_features, CompileTimeImports compile_imports)
       : streaming_decoder_(
-            (i::v8_flags.jitless && !i::v8_flags.wasm_jitless)
+            i::v8_flags.disallow_wasm_codegen
                 ? nullptr
                 : i::wasm::GetWasmEngine()->StartStreamingCompilation(
                       enabled_features, std::move(compile_imports),
@@ -196,10 +197,10 @@ class WasmModuleCompilation::Impl {
           resolution_callback) {
     DCHECK_NULL(resolver_->callback_);
     if (!streaming_decoder_) {
-      DCHECK(i::v8_flags.jitless && !i::v8_flags.wasm_jitless);
+      DCHECK(i::v8_flags.disallow_wasm_codegen);
       i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(isolate);
       ErrorThrower thrower(i_isolate, "WasmModuleCompilation");
-      thrower.CompileError("Wasm code generation disallowed in jitless mode");
+      thrower.CompileError("Wasm code generation disallowed");
       resolution_callback(Local<Value>{Utils::ToLocal(thrower.Reify())});
       return;
     }
@@ -3099,7 +3100,7 @@ constexpr wasm::ValueType kWasmExceptionTagParams[] = {
     wasm::kWasmExternRef,
 };
 constexpr wasm::FunctionSig kWasmExceptionTagSignature{
-    0, arraysize(kWasmExceptionTagParams), kWasmExceptionTagParams};
+    0, std::size(kWasmExceptionTagParams), kWasmExceptionTagParams};
 }  // namespace
 
 // static

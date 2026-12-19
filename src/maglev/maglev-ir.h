@@ -791,9 +791,24 @@ constexpr bool IsTruncatingToInt32(Opcode opcode) {
   }
 }
 
+constexpr bool IsTruncatableInt32WithOverflow(Opcode opcode) {
+  switch (opcode) {
+    case Opcode::kInt32AddWithOverflow:
+    case Opcode::kInt32SubtractWithOverflow:
+    case Opcode::kInt32MultiplyWithOverflow:
+    case Opcode::kInt32IncrementWithOverflow:
+    case Opcode::kInt32DecrementWithOverflow:
+      return true;
+    default:
+      return false;
+  }
+}
+
 constexpr bool CanTriggerTruncationPass(Opcode opcode) {
   if (IsInt32BitwiseBinaryOperationNode(opcode)) return true;
   switch (opcode) {
+    case Opcode::kInt32BitwiseNot:
+    case Opcode::kInt32CountLeadingZeros:
     case Opcode::kTruncateFloat64ToInt32:
     case Opcode::kTruncateHoleyFloat64ToInt32:
     case Opcode::kCheckedFloat64ToInt32:
@@ -11495,7 +11510,7 @@ class ReturnedValue : public ValueNodeT<ReturnedValue> {
 };
 static_assert(sizeof(ReturnedValue) <= sizeof(CallKnownJSFunction));
 
-// A call to a known JS builtin whose builtin id is in MAGLEV_REDUCED_BUILTIN.
+// A call to a known JS builtin whose builtin id is in MAGLEV_REDUCER_BUILTIN.
 // Carries an EagerDeoptInfo* so the optimizer can speculate.
 class CallKnownBuiltin : public VarargsValueNodeT<4, CallKnownBuiltin> {
  public:
