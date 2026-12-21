@@ -8638,6 +8638,7 @@ void CodeGenerator::AssembleArchTableSwitch(Instruction* instr) {
   Label* const table = AddJumpTable(cases);
   __ cmpl(input, Immediate(case_count));
   __ j(above_equal, GetLabel(i.InputRpo(1)));
+  // LINT.IfChange(TableSwitch)
   __ leaq(kScratchRegister, Operand(table));
 
   if (V8_UNLIKELY(Builtins::IsBuiltinId(masm_.builtin()))) {
@@ -8657,6 +8658,10 @@ void CodeGenerator::AssembleArchTableSwitch(Instruction* instr) {
     // jmp [table + index*8]
     __ jmp(Operand(kScratchRegister, input, times_8, 0), /*notrack=*/true);
   }
+  // clang-format off
+  // LINT.ThenChange(
+  //   /src/sandbox/generated-code-validator-x64.cc:TryMatchJumpTable)
+  // clang-format on
 }
 
 void CodeGenerator::AssembleArchSelect(Instruction* instr,
@@ -8682,6 +8687,7 @@ void CodeGenerator::AssembleArchSelect(Instruction* instr,
         __ cfcmovl(cc, i.OutputRegister(), i.InputRegister(false_value_index),
                    i.InputRegister(last_input));
         if (condition == kUnorderedNotEqual) {
+          DCHECK_NE(i.OutputRegister(), i.InputRegister(last_input));
           __ cfcmovl(parity_even, i.OutputRegister(), i.OutputRegister(),
                      i.InputRegister(last_input));
         }
@@ -8714,8 +8720,8 @@ void CodeGenerator::AssembleArchSelect(Instruction* instr,
         __ cfcmovq(cc, i.OutputRegister(), i.InputRegister(false_value_index),
                    i.InputRegister(last_input));
         if (condition == kUnorderedNotEqual) {
-          __ cfcmovq(parity_even, i.OutputRegister(),
-                     i.InputRegister(false_value_index),
+          DCHECK_NE(i.OutputRegister(), i.InputRegister(last_input));
+          __ cfcmovq(parity_even, i.OutputRegister(), i.OutputRegister(),
                      i.InputRegister(last_input));
         }
       } else {
@@ -8730,8 +8736,7 @@ void CodeGenerator::AssembleArchSelect(Instruction* instr,
         __ cfcmovq(cc, i.OutputRegister(), i.InputRegister(false_value_index),
                    i.InputOperand(last_input));
         if (condition == kUnorderedNotEqual) {
-          __ cfcmovq(parity_even, i.OutputRegister(),
-                     i.InputRegister(false_value_index),
+          __ cfcmovq(parity_even, i.OutputRegister(), i.OutputRegister(),
                      i.InputOperand(last_input));
         }
       } else {

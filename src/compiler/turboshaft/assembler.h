@@ -3114,14 +3114,18 @@ class AssemblerOpInterface : public Next {
 #endif  // V8_COMPRESS_POINTERS
   }
 
-  V<Object> LoadFixedArrayElement(V<FixedArray> array, int index) {
-    return Load(array, LoadOp::Kind::TaggedBase(),
-                MemoryRepresentation::AnyTagged(),
+  V<Object> LoadFixedArrayElement(
+      V<FixedArray> array, int index,
+      MemoryRepresentation rep = MemoryRepresentation::AnyTagged()) {
+    DCHECK(rep.IsCompressibleTagged());
+    return Load(array, LoadOp::Kind::TaggedBase(), rep,
                 FixedArray::OffsetOfElementAt(index));
   }
-  V<Object> LoadFixedArrayElement(V<FixedArray> array, V<WordPtr> index) {
-    return Load(array, index, LoadOp::Kind::TaggedBase(),
-                MemoryRepresentation::AnyTagged(),
+  V<Object> LoadFixedArrayElement(
+      V<FixedArray> array, V<WordPtr> index,
+      MemoryRepresentation rep = MemoryRepresentation::AnyTagged()) {
+    DCHECK(rep.IsCompressibleTagged());
+    return Load(array, index, LoadOp::Kind::TaggedBase(), rep,
                 FixedArray::OffsetOfElementAt(0), kTaggedSizeLog2);
   }
 
@@ -5271,7 +5275,13 @@ class AssemblerOpInterface : public Next {
   V<root_type_t<index>> LoadRoot() {
     using RootObjectType = root_type_t<index>;
     Isolate* isolate = __ data()->isolate();
-    if (RootsTable::IsImmortalImmovable(index)) {
+    constexpr MemoryRepresentation rep =
+        is_subtype_v<RootObjectType, HeapObject>
+            ? MemoryRepresentation::UncompressedTaggedPointer()
+        : std::is_same_v<RootObjectType, Smi>
+            ? MemoryRepresentation::UncompressedTaggedSigned()
+            : MemoryRepresentation::AnyUncompressedTagged();
+    if constexpr (RootsTable::IsImmortalImmovable(index)) {
       if (isolate != nullptr) {
         Handle<Object> root = isolate->root_handle(index);
         const bool is_smi = i::IsSmi(*root);
@@ -5286,11 +5296,9 @@ class AssemblerOpInterface : public Next {
         return HeapConstantMaybeHole(i::Cast<RootObjectType>(root));
       }
       return Load(LoadRootRegister(), LoadOp::Kind::RawAligned().Immutable(),
-                  MemoryRepresentation::AnyUncompressedTagged(),
-                  IsolateData::root_slot_offset(index));
+                  rep, IsolateData::root_slot_offset(index));
     } else {
-      return Load(LoadRootRegister(), LoadOp::Kind::RawAligned(),
-                  MemoryRepresentation::AnyUncompressedTagged(),
+      return Load(LoadRootRegister(), LoadOp::Kind::RawAligned(), rep,
                   IsolateData::root_slot_offset(index));
     }
   }
