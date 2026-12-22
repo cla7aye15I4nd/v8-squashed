@@ -226,8 +226,8 @@ class V8_NODISCARD MaglevGraphBuilder::SaveCallSpeculationScope {
         saved_(builder->current_speculation_feedback()),
         saved_mode_(builder->reducer_.current_speculation_mode()) {
     // Only set the current speculation feedback if speculation is allowed.
-    SpeculationMode mode = MaglevGraphBuilder::GetSpeculationMode(
-        builder_->broker(), feedback_source);
+    SpeculationMode mode =
+        builder_->broker()->GetSpeculationModeForCall(feedback_source);
     if (mode != SpeculationMode::kDisallowSpeculation) {
       builder_->reducer_.set_current_speculation_feedback(feedback_source);
       builder_->reducer_.set_current_speculation_mode(mode);
@@ -250,17 +250,6 @@ class V8_NODISCARD MaglevGraphBuilder::SaveCallSpeculationScope {
   compiler::FeedbackSource saved_;
   SpeculationMode saved_mode_;
 };
-
-// static
-SpeculationMode MaglevGraphBuilder::GetSpeculationMode(
-    compiler::JSHeapBroker* broker, compiler::FeedbackSource feedback_source) {
-  if (!feedback_source.IsValid()) return SpeculationMode::kDisallowSpeculation;
-  compiler::ProcessedFeedback const& processed_feedback =
-      broker->GetFeedbackForCall(feedback_source);
-  return processed_feedback.IsInsufficient()
-             ? SpeculationMode::kDisallowSpeculation
-             : processed_feedback.AsCall().speculation_mode();
-}
 
 MaglevGraphBuilder::LazyDeoptResultLocationScope::LazyDeoptResultLocationScope(
     MaglevGraphBuilder* builder, interpreter::Register result_location,
@@ -4073,7 +4062,12 @@ compiler::OptionalJSObjectRef MaglevGraphBuilder::TryGetConstantDataFieldHolder(
   }
   if (compiler::OptionalJSObjectRef c =
           TryGetConstant<JSObject>(lookup_start_object)) {
-    return c.value();
+    // The constant's compile-time map can differ from the known runtime maps
+    // (e.g. after a map transition or on a dead path).
+    if (base::contains(access_info.lookup_start_object_maps(),
+                       c->map(broker()))) {
+      return c.value();
+    }
   }
   return {};
 }
@@ -11613,7 +11607,11 @@ ReduceResult MaglevGraphBuilder::BuildCallKnownJSFunction(
   // reduction never fires, the node codegens as a normal JS builtin call (same
   // as the builtin branch of CallKnownJSFunction). Wasm wrappers don't have a
   // Builtin id so they never take this path.
-  if (shared.HasBuiltinId() && IsReducibleBuiltin(shared.builtin_id())) {
+  // Use a single load since an uncompiled eager inner function's SFI can
+  // concurrently transition from kCompileLazy (which is not reducible).
+  if (std::optional<Builtin> builtin = shared.TryGetBuiltinId();
+      builtin.has_value() && IsReducibleBuiltin(*builtin)) {
+    DCHECK_NE(*builtin, Builtin::kCompileLazy);
     size_t input_count = args.count() + CallKnownBuiltin::kFixedInputCount;
     return AddNewNode<CallKnownBuiltin>(
         input_count,
@@ -11625,8 +11623,8 @@ ReduceResult MaglevGraphBuilder::BuildCallKnownJSFunction(
           }
           return ReduceResult::Done();
         },
-        shared.builtin_id(), dispatch_handle, shared, tagged_function,
-        tagged_context, tagged_receiver, tagged_new_target, feedback_source);
+        *builtin, dispatch_handle, shared, tagged_function, tagged_context,
+        tagged_receiver, tagged_new_target, feedback_source);
   }
 
   return reducer().BuildCallKnownJSFunction(
@@ -12646,6 +12644,20 @@ ReduceResult MaglevGraphBuilder::VisitCallRuntime() {
           {current_interpreter_frame_.get(args[0])}));
       SetAccumulator(GetRootConstant(RootIndex::kUndefinedValue));
       return ReduceResult::Done();
+    case Runtime::kTurboshaftInt32Constant: {
+      if (!is_turbolev()) break;
+      std::optional<int32_t> cst =
+          TryGetInt32Constant(current_interpreter_frame_.get(args[0]));
+      if (!cst) break;
+      return SetAccumulator(AddNewNode<TurboshaftInt32Constant>({}, *cst));
+    }
+    case Runtime::kTurboshaftFloat64Constant: {
+      if (!is_turbolev()) break;
+      std::optional<Float64> cst = TryGetFloat64Constant(
+          current_interpreter_frame_.get(args[0]), NodeType::kNumber);
+      if (!cst) break;
+      return SetAccumulator(AddNewNode<TurboshaftFloat64Constant>({}, *cst));
+    }
     case Runtime::kAssertPeeled:
       if (!is_turbolev()) break;
       RETURN_IF_ABORT(AddNewNode<AssertPeeled>({}, true));

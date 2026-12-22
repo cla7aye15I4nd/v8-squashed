@@ -5369,6 +5369,7 @@ v8_header_set("v8_internal_headers") {
       "src/maglev/maglev-assembler-inl.h",
       "src/maglev/maglev-assembler.h",
       "src/maglev/maglev-basic-block.h",
+      "src/maglev/maglev-call-site-info.h",
       "src/maglev/maglev-code-gen-state-inl.h",
       "src/maglev/maglev-code-gen-state.h",
       "src/maglev/maglev-code-generator.h",
@@ -9036,15 +9037,17 @@ group("v8_fuzzers") {
 
   if (v8_enable_webassembly) {
     if (v8_wasm_random_fuzzers) {
-      data_deps += [
-        ":v8_simple_wasm_compile_fuzzer",
+      data_deps += [ ":v8_simple_wasm_compile_fuzzer" ]
+
+      # Keep building fuzzers without regression inputs, but do not ship them.
+      deps = [
         ":v8_simple_wasm_compile_revec_fuzzer",
         ":v8_simple_wasm_compile_simd_fuzzer",
         ":v8_simple_wasm_init_expr_fuzzer",
       ]
 
       if (!v8_disable_write_barriers) {
-        data_deps += [
+        deps += [
           ":v8_simple_wasm_compile_all_fuzzer",
           ":v8_simple_wasm_compile_wasmgc_fuzzer",
           ":v8_simple_wasm_deopt_fuzzer",
