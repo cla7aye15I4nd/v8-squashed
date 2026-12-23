@@ -62,6 +62,9 @@ class MaglevGraphBuilder {
   using MapInference = maglev::MapInference<MaglevGraphBuilder>;
   using CallArguments = ::v8::internal::maglev::CallArguments;
 
+  using DisallowEagerDeoptScope =
+      MaglevReducer<MaglevGraphBuilder>::DisallowEagerDeoptScope;
+
   using EagerDeoptFrameScope =
       MaglevReducer<MaglevGraphBuilder>::EagerDeoptFrameScope;
 
@@ -109,8 +112,6 @@ class MaglevGraphBuilder {
   void BuildLoopForPeeling();
   void BuildLoopHeader(int offset);
 
-  void OsrAnalyzePrequel();
-
   void BuildBody();
 
   SmiConstant* GetSmiConstant(int constant) const {
@@ -131,10 +132,10 @@ class MaglevGraphBuilder {
   Float64Constant* GetFloat64Constant(double constant) {
     return graph()->GetFloat64Constant(constant);
   }
-  Float64Constant* GetFloat64Constant(Float64 constant) {
+  Float64Constant* GetFloat64Constant(i::Float64 constant) {
     return graph()->GetFloat64Constant(constant);
   }
-  HoleyFloat64Constant* GetHoleyFloat64Constant(Float64 constant) {
+  HoleyFloat64Constant* GetHoleyFloat64Constant(i::Float64 constant) {
     return graph()->GetHoleyFloat64Constant(constant);
   }
   RootConstant* GetRootConstant(RootIndex index) {
@@ -220,7 +221,9 @@ class MaglevGraphBuilder {
 
   bool is_turbolev() const { return is_turbolev_; }
 
-  bool should_abort_compilation() const { return should_abort_compilation_; }
+  bool should_abort_compilation() const {
+    return compilation_unit_->info()->has_bailout_reason();
+  }
 
   bool is_tracing() const {
     return v8_flags.trace_maglev_graph_building &&
@@ -645,8 +648,8 @@ class MaglevGraphBuilder {
 
   std::optional<int32_t> TryGetInt32Constant(ValueNode* value);
   std::optional<uint32_t> TryGetUint32Constant(ValueNode* value);
-  std::optional<Float64> TryGetFloat64Constant(ValueNode* value,
-                                               NodeType assumed_input_type);
+  std::optional<i::Float64> TryGetFloat64Constant(ValueNode* value,
+                                                  NodeType assumed_input_type);
 
   // Get an Int32 representation node whose value is equivalent to the given
   // node.
@@ -1134,8 +1137,6 @@ class MaglevGraphBuilder {
 
   MaybeReduceResult TryBuildAndAllocateJSGeneratorObject(ValueNode* closure,
                                                          ValueNode* receiver);
-  MaybeReduceResult TryBuildAndAllocateJSAsyncFunctionObject(
-      ValueNode* closure, ValueNode* receiver, VirtualObject* promise);
 
   ReduceResult BuildGenericConstruct(
       ValueNode* target, ValueNode* new_target, ValueNode* context,
@@ -1351,7 +1352,7 @@ class MaglevGraphBuilder {
       compiler::PropertyAccessInfo const& access_info) {
     return reducer_.TryFoldLoadConstantDataField(holder, access_info);
   }
-  std::optional<Float64> TryFoldLoadConstantDoubleField(
+  std::optional<i::Float64> TryFoldLoadConstantDoubleField(
       compiler::JSObjectRef holder,
       compiler::PropertyAccessInfo const& access_info);
 
@@ -1359,10 +1360,6 @@ class MaglevGraphBuilder {
   ReduceResult BuildLoadField(compiler::PropertyAccessInfo const& access_info,
                               ValueNode* lookup_start_object,
                               compiler::NameRef name);
-  MaybeReduceResult BuildLoadDictionaryField(
-      ValueNode* receiver, compiler::PropertyAccessInfo const& access_info,
-      ValueNode* lookup_start_object, compiler::NameRef name,
-      compiler::FeedbackSource const& feedback_source);
   MaybeReduceResult TryBuildStoreField(
       compiler::PropertyAccessInfo const& access_info, ValueNode* receiver,
       compiler::AccessMode access_mode, compiler::NameRef name);
@@ -1896,7 +1893,7 @@ class MaglevGraphBuilder {
                        predecessor_count_[offset] + diff);
     uint32_t updated_pred_count = predecessor_count_[offset] + diff;
     if (updated_pred_count > NodeBase::kMaxInputs) {
-      should_abort_compilation_ = true;
+      AbortCompilation(graph_building_failed_reason());
       return;
     }
     predecessor_count_[offset] = updated_pred_count;
@@ -1913,7 +1910,6 @@ class MaglevGraphBuilder {
   uint32_t* predecessor_count_;
 
   int peeled_iteration_count_ = 0;
-  bool any_peeled_loop_ = false;
   bool allow_loop_peeling_;
 
   bool in_peeled_iteration() const {
@@ -2013,10 +2009,15 @@ class MaglevGraphBuilder {
 
   InterpreterFrameState current_interpreter_frame_;
 
-  ValueNode* inlined_new_target_ = nullptr;
-
   bool is_turbolev_ = false;
-  bool should_abort_compilation_ = false;
+
+  void AbortCompilation(BailoutReason reason) {
+    compilation_unit_->info()->set_bailout_reason(reason);
+  }
+  BailoutReason graph_building_failed_reason() const {
+    return is_turbolev() ? BailoutReason::kTurbofanGraphBuildingFailed
+                         : BailoutReason::kMaglevGraphBuildingFailed;
+  }
 
   // Bytecode offset at which compilation should start.
   int entrypoint_;

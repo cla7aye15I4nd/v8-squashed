@@ -1150,56 +1150,34 @@ bool TryEmitMultiplySub(InstructionSelector* selector, OpIndex node,
 }
 
 std::tuple<InstructionCode, ImmediateMode> GetStoreOpcodeAndImmediate(
-    MemoryRepresentation stored_rep, bool paired) {
+    MemoryRepresentation stored_rep) {
   switch (stored_rep) {
     case MemoryRepresentation::Int8():
     case MemoryRepresentation::Uint8():
-      CHECK(!paired);
       return {kArm64Strb, kLoadStoreImm8};
     case MemoryRepresentation::Int16():
     case MemoryRepresentation::Uint16():
-      CHECK(!paired);
       return {kArm64Strh, kLoadStoreImm16};
     case MemoryRepresentation::Int32():
     case MemoryRepresentation::Uint32():
-      return {paired ? kArm64StrWPair : kArm64StrW, kLoadStoreImm32};
+      return {kArm64StrW, kLoadStoreImm32};
     case MemoryRepresentation::Int64():
     case MemoryRepresentation::Uint64():
-      return {paired ? kArm64StrPair : kArm64Str, kLoadStoreImm64};
+      return {kArm64Str, kLoadStoreImm64};
     case MemoryRepresentation::Float16():
-      CHECK(!paired);
       return {kArm64StrVh, kLoadStoreImm16};
     case MemoryRepresentation::Float32():
-      CHECK(!paired);
       return {kArm64StrVs, kLoadStoreImm32};
     case MemoryRepresentation::Float64():
-      CHECK(!paired);
       return {kArm64StrVd, kLoadStoreImm64};
     case MemoryRepresentation::AnyTagged():
     case MemoryRepresentation::TaggedPointer():
     case MemoryRepresentation::TaggedSigned():
-      if (paired) {
-        // There is an inconsistency here on how we treat stores vs. paired
-        // stores. In the normal store case we have special opcodes for
-        // compressed fields and the backend decides whether to write 32 or 64
-        // bits. However, for pairs this does not make sense, since the
-        // paired values could have different representations (e.g.,
-        // compressed paired with word32). Therefore, we decide on the actual
-        // machine representation already in instruction selection.
-#ifdef V8_COMPRESS_POINTERS
-        static_assert(ElementSizeLog2Of(MachineRepresentation::kTagged) == 2);
-        return {kArm64StrWPair, kLoadStoreImm32};
-#else
-        static_assert(ElementSizeLog2Of(MachineRepresentation::kTagged) == 3);
-        return {kArm64StrPair, kLoadStoreImm64};
-#endif
-      }
       return {kArm64StrCompressTagged,
               COMPRESS_POINTERS_BOOL ? kLoadStoreImm32 : kLoadStoreImm64};
     case MemoryRepresentation::AnyUncompressedTagged():
     case MemoryRepresentation::UncompressedTaggedPointer():
     case MemoryRepresentation::UncompressedTaggedSigned():
-      CHECK(!paired);
       return {kArm64Str, kLoadStoreImm64};
     case MemoryRepresentation::ProtectedPointer():
       // We never store directly to protected pointers from generated code.
@@ -1207,10 +1185,8 @@ std::tuple<InstructionCode, ImmediateMode> GetStoreOpcodeAndImmediate(
     case MemoryRepresentation::TrustedPointer():
       return {kArm64StrTrustedPointer, kLoadStoreImm32};
     case MemoryRepresentation::SandboxedPointer():
-      CHECK(!paired);
       return {kArm64StrEncodeSandboxedPointer, kLoadStoreImm64};
     case MemoryRepresentation::Simd128():
-      CHECK(!paired);
       return {kArm64StrVq, kLoadStoreImm128};
     case MemoryRepresentation::Simd256():
       UNREACHABLE();
@@ -1597,7 +1573,18 @@ void InstructionSelector::VisitTrappingLoad(OpIndex node) { VisitLoad(node); }
 
 void InstructionSelector::VisitStorePair(OpIndex node) {
   Arm64OperandGenerator g(this);
-  UNIMPLEMENTED();
+  const StorePairOp& store = Cast<StorePairOp>(node);
+  InstructionCode opcode =
+      store.first_rep.SizeInBytes() == 4 ? kArm64StrWPair : kArm64StrPair;
+
+  InstructionOperand inputs[4];
+  size_t input_count = 0;
+  inputs[input_count++] = g.UseRegisterOrImmediateZero(store.first());
+  inputs[input_count++] = g.UseRegisterOrImmediateZero(store.second());
+  inputs[input_count++] = g.UseRegister(store.base());
+  inputs[input_count++] = g.UseImmediate(store.offset);
+  opcode |= AddressingModeField::encode(kMode_MRI);
+  Emit(opcode, 0, nullptr, input_count, inputs);
 }
 
 void InstructionSelector::VisitStore(OpIndex node) {
@@ -1679,8 +1666,7 @@ void InstructionSelector::VisitStore(OpIndex node) {
 
   InstructionCode opcode;
   ImmediateMode immediate_mode;
-  std::tie(opcode, immediate_mode) =
-      GetStoreOpcodeAndImmediate(store_rep, false);
+  std::tie(opcode, immediate_mode) = GetStoreOpcodeAndImmediate(store_rep);
 
   InstructionOperand value_operand =
       g.UseRegisterOrImmediateZero(store_view.value());
@@ -5529,8 +5515,11 @@ bool TryEmitS128Xar(InstructionSelector* selector, OpIndex node) {
     }
   }
   // If we don't find an xor, pass a zero so we perform a rotate and no xor.
+  InstructionOperand zero = g.TempSimd128Register();
+  selector->Emit(kArm64S128Const, zero, g.UseImmediate(0), g.UseImmediate(0),
+                 g.UseImmediate(0), g.UseImmediate(0));
   selector->Emit(kArm64Xar, g.DefineAsRegister(node),
-                 g.UseRegister(shl_op->input()), g.TempImmediate(0),
+                 g.UseRegister(shl_op->input()), zero,
                  g.UseImmediate(shru_const));
   return true;
 }

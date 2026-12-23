@@ -1662,7 +1662,7 @@ void AllocateElementsArray::GenerateCode(MaglevAssembler* masm,
     if (IsDoubleElementsKind(elements_kind_)) {
       MaglevAssembler::TemporaryRegisterScope double_temps(masm);
       DoubleRegister double_hole = double_temps.AcquireDouble();
-      __ Move(double_hole, Float64::hole_nan());
+      __ Move(double_hole, i::Float64::hole_nan());
       __ bind(&loop);
       __ DecrementInt32(length);
       __ StoreFixedDoubleArrayElement(elements, length, double_hole);
@@ -2064,17 +2064,30 @@ void CheckedInt32ToUint32::GenerateCode(MaglevAssembler* masm,
 void CheckedIntPtrToUint32::SetValueLocationConstraints() {
   UseRegister(ValueInput());
   DefineSameAsFirst(this);
+#ifdef V8_TARGET_ARCH_64_BIT
   set_temporaries_needed(1);
+#endif
 }
 
 void CheckedIntPtrToUint32::GenerateCode(MaglevAssembler* masm,
                                          const ProcessingState& state) {
+  Register value = ToRegister(ValueInput());
+  DCHECK_EQ(value, ToRegister(result()));
+#ifdef V8_TARGET_ARCH_64_BIT
   MaglevAssembler::TemporaryRegisterScope temps(masm);
   Register scratch = temps.Acquire();
-  __ Move(scratch, std::numeric_limits<uint32_t>::max());
+  __ Move(scratch, static_cast<intptr_t>(std::numeric_limits<uint32_t>::max()));
   __ CompareIntPtrAndJumpIf(
-      ToRegister(ValueInput()), scratch, kUnsignedGreaterThan,
+      value, scratch, kUnsignedGreaterThan,
       __ GetDeoptLabel(this, DeoptimizeReason::kNotUint32));
+  if constexpr (!IsZeroExtendedRepresentation(ValueRepresentation::kUint32)) {
+    __ SignExtend32To64Bits(value, value);
+  }
+#else
+  __ CompareInt32AndJumpIf(
+      value, 0, kLessThan,
+      __ GetDeoptLabel(this, DeoptimizeReason::kNotUint32));
+#endif
 }
 
 void UnsafeInt32ToUint32::SetValueLocationConstraints() {
@@ -3937,7 +3950,7 @@ void StoreFixedDoubleArrayHole::GenerateCode(MaglevAssembler* masm,
   }
   MaglevAssembler::TemporaryRegisterScope temps(masm);
   DoubleRegister hole = temps.AcquireDouble();
-  __ Move(hole, Float64::hole_nan());
+  __ Move(hole, i::Float64::hole_nan());
   __ StoreFixedDoubleArrayElement(elements, index, hole);
 }
 
@@ -9509,7 +9522,7 @@ void IntPtrConstant::PrintParams(std::ostream& os) const {
 
 namespace {
 
-void PrintFloat64(std::ostream& os, Float64 value) {
+void PrintFloat64(std::ostream& os, i::Float64 value) {
   if (value.is_nan()) {
     os << "(NaN [0x" << std::hex << value.get_bits() << std::dec << "]";
     if (value.is_hole_nan()) {
@@ -9800,11 +9813,19 @@ void LoadContextSlot::PrintParams(std::ostream& os) const {
 }
 
 void LoadFloat64::PrintParams(std::ostream& os) const {
-  os << "(0x" << std::hex << offset() << std::dec << ")";
+  os << "(0x" << std::hex << offset() << std::dec;
+  if (is_const()) {
+    os << ", is_const";
+  }
+  os << ")";
 }
 
 void LoadInt32::PrintParams(std::ostream& os) const {
-  os << "(0x" << std::hex << offset() << std::dec << ")";
+  os << "(0x" << std::hex << offset() << std::dec;
+  if (is_const()) {
+    os << ", is_const";
+  }
+  os << ")";
 }
 
 void LoadUint32::PrintParams(std::ostream& os) const {

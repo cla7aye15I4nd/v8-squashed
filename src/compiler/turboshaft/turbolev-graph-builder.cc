@@ -1611,10 +1611,7 @@ class GraphBuildingNodeProcessor {
           __ Word32Constant(kPlaceholderDispatchHandle.value()));
 #endif
 
-      // Load the context from {callee}.
-      OpIndex context =
-          __ LoadField(callee, AccessBuilder::ForJSFunctionContext());
-      arguments.push_back(context);
+      arguments.push_back(Map(node->ContextInput()));
 
       const CallDescriptor* descriptor = Linkage::GetJSCallDescriptor(
           graph_zone(), false,
@@ -3574,13 +3571,17 @@ class GraphBuildingNodeProcessor {
   }
   maglev::ProcessResult Process(maglev::LoadFloat64* node,
                                 const maglev::ProcessingState& state) {
-    SetMap(node, __ Load(Map(node->ValueInput()), LoadOp::Kind::TaggedBase(),
+    LoadOp::Kind kind = LoadOp::Kind::TaggedBase();
+    if (node->is_const()) kind = kind.Immutable();
+    SetMap(node, __ Load(Map(node->ValueInput()), kind,
                          MemoryRepresentation::Float64(), node->offset()));
     return maglev::ProcessResult::kContinue;
   }
   maglev::ProcessResult Process(maglev::LoadInt32* node,
                                 const maglev::ProcessingState& state) {
-    SetMap(node, __ Load(Map(node->ValueInput()), LoadOp::Kind::TaggedBase(),
+    LoadOp::Kind kind = LoadOp::Kind::TaggedBase();
+    if (node->is_const()) kind = kind.Immutable();
+    SetMap(node, __ Load(Map(node->ValueInput()), kind,
                          MemoryRepresentation::Int32(), node->offset()));
     return maglev::ProcessResult::kContinue;
   }
@@ -4699,7 +4700,7 @@ class GraphBuildingNodeProcessor {
       AssertFloat64IsSmi(value);
     }
 #endif
-    V<Word32> result_int32 = __ JSTruncateFloat64ToWord32(value);
+    V<Word32> result_int32 = __ TruncateFloat64ToInt32OverflowUndefined(value);
     SetMap(node, __ TagSmi(result_int32));
     return maglev::ProcessResult::kContinue;
   }
@@ -4711,7 +4712,7 @@ class GraphBuildingNodeProcessor {
       AssertHoleyFloat64IsSmi(value);
     }
 #endif
-    V<Word32> result_int32 = __ JSTruncateFloat64ToWord32(value);
+    V<Word32> result_int32 = __ TruncateFloat64ToInt32OverflowUndefined(value);
     SetMap(node, __ TagSmi(result_int32));
     return maglev::ProcessResult::kContinue;
   }
@@ -5589,7 +5590,14 @@ class GraphBuildingNodeProcessor {
   template <
       Either<maglev::UnsafeFloat64ToInt32, maglev::UnsafeHoleyFloat64ToInt32> T>
   maglev::ProcessResult Process(T* node, const maglev::ProcessingState& state) {
-    SetMap(node, __ JSTruncateFloat64ToWord32(Map(node->ValueInput())));
+    V<Float64> value = Map<Float64>(node->ValueInput());
+    V<Word32> result = __ TruncateFloat64ToInt32OverflowUndefined(value);
+#ifdef DEBUG
+    if (v8_flags.debug_code) {
+      __ Assert(__ Float64Equal(value, __ ChangeInt32ToFloat64(result)));
+    }
+#endif
+    SetMap(node, result);
     return maglev::ProcessResult::kContinue;
   }
 

@@ -1624,23 +1624,7 @@ void InstructionSelector::VisitBlock(const Block* block) {
     if (!node.valid()) return true;
     if (!source_positions_) return true;
 
-    SourcePosition source_position;
-#if V8_ENABLE_SIMD128 && V8_TARGET_ARCH_X64
-    if (const Simd128UnaryOp* op =
-            TryCast<Opmask::kSimd128F64x2PromoteLowF32x4>(node);
-        V8_UNLIKELY(op)) {
-      // On x64 there exists an optimization that folds
-      // `kF64x2PromoteLowF32x4` and `kS128Load64Zero` together into a single
-      // instruction. If the instruction causes an out-of-bounds memory
-      // access exception, then the stack trace has to show the source
-      // position of the `kS128Load64Zero` and not of the
-      // `kF64x2PromoteLowF32x4`.
-      if (CanOptimizeF64x2PromoteLowF32x4(node)) {
-        node = op->input();
-      }
-    }
-#endif  // V8_ENABLE_SIMD128 && V8_TARGET_ARCH_X64
-    source_position = (*source_positions_)[node];
+    SourcePosition source_position = (*source_positions_)[node];
     if (source_position.IsKnown() && IsSourcePositionUsed(node)) {
       // {instructions_} is in reverse execution order here. Skip leading
       // kArchNop instructions (e.g., constant definitions emitted before a
@@ -4026,6 +4010,8 @@ void InstructionSelector::VisitNode(OpIndex node) {
       }
       UNREACHABLE();
     }
+    case Opcode::kStorePair:
+      return VisitStorePair(node);
     case Opcode::kTaggedBitcast: {
       const TaggedBitcastOp& cast = op.Cast<TaggedBitcastOp>();
       switch (multi(cast.from, cast.to)) {
@@ -4072,6 +4058,14 @@ void InstructionSelector::VisitNode(OpIndex node) {
           UNIMPLEMENTED();
       }
     }
+#ifdef V8_ENABLE_SANDBOX
+    case Opcode::kDecompressTagged: {
+      const DecompressTaggedOp& decompress = op.Cast<DecompressTaggedOp>();
+      MarkAsRepresentation(decompress.rep, node);
+      OperandGenerator g(this);
+      return EmitDecompressTaggedValue(node, g.UseRegister(decompress.input()));
+    }
+#endif  // V8_ENABLE_SANDBOX
     case Opcode::kPhi:
       MarkAsRepresentation(op.Cast<PhiOp>().rep, node);
       return VisitPhi(node);

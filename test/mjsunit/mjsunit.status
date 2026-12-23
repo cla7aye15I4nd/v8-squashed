@@ -889,6 +889,7 @@
   'sandbox/regress/regress-574792351': [SKIP],
   'sandbox/regress/regress-575053489': [SKIP],
   'sandbox/regress/regress-580519552': [SKIP],
+  'sandbox/regress/regress-580748798-4': [SKIP],
   'sandbox/regress/regress-581087235': [SKIP],
   'sandbox/regress/regress-581130652': [SKIP],
   'sandbox/regress/regress-581560002': [SKIP],
@@ -973,6 +974,7 @@
   'regress/wasm/regress-410295354': ['--drumbrake-exnref'],
   'regress/wasm/regress-563427048': ['--drumbrake-exnref'],
   'regress/wasm/regress-593731968-exnref': ['--drumbrake-exnref'],
+  'regress/wasm/regress-597906360*': ['--drumbrake-exnref'],
   'wasm/exnref*': ['--drumbrake-exnref'],
   'wasm/gc-casts-exnref': ['--drumbrake-exnref'],
   'wasm/js-wrapper-typechecks': ['--drumbrake-exnref'],
@@ -2408,6 +2410,7 @@
 
   # Intentionally non-deterministic using shared arraybuffers between workers.
   'huge-typedarrays-*': [SKIP],
+  'math-sum-precise/regress-585058219': [SKIP],
   'wasm/atomic-wait-multi-memory': [SKIP],
   'wasm/atomics-stress': [SKIP],
   'wasm/atomics64-stress': [SKIP],
