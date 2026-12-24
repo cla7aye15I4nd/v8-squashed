@@ -267,7 +267,6 @@ class RegisterAllocationData final : public ZoneObject {
   ZoneVector<TopLevelLiveRange*>& fixed_simd128_live_ranges() {
     return fixed_simd128_live_ranges_;
   }
-  ZoneVector<SparseBitVector*>& live_in_sets() { return live_in_sets_; }
   InstructionSequence* code() const { return code_; }
   // This zone is for data structures only needed during register allocation
   // phases.
@@ -318,7 +317,6 @@ class RegisterAllocationData final : public ZoneObject {
   const char* const debug_name_;
   const RegisterConfiguration* const config_;
   PhiMap phi_map_;
-  ZoneVector<SparseBitVector*> live_in_sets_;
   ZoneVector<TopLevelLiveRange*> live_ranges_;
   ZoneVector<TopLevelLiveRange*> fixed_live_ranges_;
   ZoneVector<TopLevelLiveRange*> fixed_float_live_ranges_;
@@ -732,8 +730,6 @@ class V8_EXPORT_PRIVATE LiveRange : public NON_EXPORTED_BASE(ZoneObject) {
 
   LiveRange* next() const { return next_; }
 
-  int relative_id() const { return relative_id_; }
-
   bool IsEmpty() const { return intervals_.empty(); }
 
   InstructionOperand GetAssignedOperand() const;
@@ -854,13 +850,16 @@ class V8_EXPORT_PRIVATE LiveRange : public NON_EXPORTED_BASE(ZoneObject) {
   bool RegisterFromBundle(int* hint) const;
   void UpdateBundleRegister(int reg) const;
 
+  // Sets `hint` to the assigned register of the initial (`TopLevel()`) live
+  // range for this virtual register, if one is assigned.
+  bool RegisterFromInitialRange(int* hint) const;
+
  private:
   friend class LinearScanAllocator;
   friend class TopLevelLiveRange;
   friend Zone;
 
-  explicit LiveRange(int relative_id, MachineRepresentation rep,
-                     TopLevelLiveRange* top_level);
+  explicit LiveRange(MachineRepresentation rep, TopLevelLiveRange* top_level);
 
   void set_unhandled_queue_index(uint32_t index) {
     DCHECK(!HasRegisterAssigned());
@@ -900,9 +899,11 @@ class V8_EXPORT_PRIVATE LiveRange : public NON_EXPORTED_BASE(ZoneObject) {
   template <class T, int size>
   using NextBitField = ControlFlowRegisterHint::Next<T, size>;
 
-  // Unique among children of the same virtual register.
-  int relative_id_;
   uint32_t bits_;
+
+  // Index in `LinearScanAllocator::UnhandledLiveRangeQueue`, or
+  // `kNotInUnhandledQueue` when not in the queue.
+  uint32_t unhandled_queue_index_;
 
   UseIntervalVector intervals_;
   // This is a view into the `positions_` owned by the `TopLevelLiveRange`.
@@ -921,10 +922,6 @@ class V8_EXPORT_PRIVATE LiveRange : public NON_EXPORTED_BASE(ZoneObject) {
   // This is used as a cache in `RegisterFromFirstHint` during register
   // allocation.
   size_t current_hint_position_index_ = 0;
-
-  // Index in `LinearScanAllocator::UnhandledLiveRangeQueue`, or
-  // `kNotInUnhandledQueue` when not in the queue.
-  uint32_t unhandled_queue_index_;
 
   // Just a cache for `Start()` and `End()` that improves locality
   // (i.e., one less pointer indirection).
@@ -1078,8 +1075,6 @@ class V8_EXPORT_PRIVATE TopLevelLiveRange final : public LiveRange {
   // if no such range exists. Uses a binary search.
   LiveRange* GetChildCovers(LifetimePosition pos);
 
-  int GetNextChildId() { return ++last_child_id_; }
-
   bool HasSpillMoveInsertionLocations() const {
     return spill_move_insertion_locations_ != nullptr;
   }
@@ -1113,7 +1108,6 @@ class V8_EXPORT_PRIVATE TopLevelLiveRange final : public LiveRange {
       SpillAtLoopHeaderNotBeneficialField::Next<bool, 1>;
 
   int vreg_;
-  int last_child_id_;
   int spill_start_index_;
   union {
     // Correct value determined by spill_type()
@@ -1230,9 +1224,6 @@ class LiveRangeBuilder final : public ZoneObject {
   InstructionSequence* code() const { return data()->code(); }
   Zone* allocation_zone() const { return data()->allocation_zone(); }
   const RegisterConfiguration* config() const { return data()->config(); }
-  ZoneVector<SparseBitVector*>& live_in_sets() const {
-    return data()->live_in_sets();
-  }
 
 #ifdef DEBUG
   // Verification.
@@ -1288,7 +1279,10 @@ class LiveRangeBuilder final : public ZoneObject {
   }
   RegisterAllocationData* const data_;
   ZoneMap<InstructionOperand*, UsePosition*> phi_hints_;
-  ZoneVector<SparseBitVector*> live_out_sets_;
+  // Holds phi inputs live-out of blocks not yet visited in reverse RPO, and
+  // live-in sets for blocks already visited (excluding values live only through
+  // back edges, which get their interval from ProcessLoopHeader).
+  ZoneVector<SparseBitVector> live_sets_;
 };
 
 class BundleBuilder final : public ZoneObject {
@@ -1531,8 +1525,6 @@ class LinearScanAllocator final : public RegisterAllocator {
                                    RpoNumber predecessor);
   RpoNumber ChooseOneOfTwoPredecessorStates(InstructionBlock* current_block,
                                             LifetimePosition boundary);
-  bool CheckConflict(MachineRepresentation rep, int reg,
-                     const RangeRegisterSmallMap& to_be_live);
   void ComputeStateFromManyPredecessors(InstructionBlock* current_block,
                                         RangeRegisterSmallMap& to_be_live);
 
@@ -1662,6 +1654,9 @@ class LiveRangeConnector final : public ZoneObject {
   Zone* code_zone() const { return code()->zone(); }
 
   bool CanEagerlyResolveControlFlow(const InstructionBlock* block) const;
+  void ResolveControlFlowForBlock(const InstructionBlock* block,
+                                  TopLevelLiveRange* live_range,
+                                  const LiveRange* cur_range);
   void ResolveControlFlow(const InstructionBlock* block,
                           const InstructionOperand& cur_op,
                           const InstructionBlock* pred,

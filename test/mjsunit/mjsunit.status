@@ -354,6 +354,9 @@
   'sandbox/regress-567222739*': [['not sparkplug_plus', SKIP]],
   'baseline/embedded-feedback-monotonic': [['not sparkplug_plus', SKIP]],
 
+  # https://crbug.com/599500883
+  'turbolev/escape-analysis-regress-596251573': [SKIP],
+
   # Because of frontend lowerings being different in Maglev and Turbofan, some
   # unit tests don't pass when using Maglev as a frontend for Turboshaft.
 
@@ -2296,6 +2299,9 @@
 ['gc_fuzzer or deopt_fuzzer', {
   # Not working with gc stress:
   'maglev/osr-to-tf': [SKIP],
+  'maglev/osr-from-ml-waits-for-tf-budget': [SKIP],
+  'maglev/osr-no-concurrent-recompilation': [SKIP],
+  'maglev/osr-to-tf-no-concurrent-recompilation': [SKIP],
 
   # BUG(v8:12725) Skipped until issue is fixed to reduce noise on alerts.
   'ignition/regress-672027': [SKIP],
@@ -2435,6 +2441,7 @@
   'regress/wasm/regress-568806936': [SKIP],
   'regress/wasm/regress-575514140': [SKIP],
   'regress/wasm/regress-577003060': [SKIP],
+  'regress/wasm/regress-586477729': [SKIP],
 
   # BUG(v8:9975).
   'es6/typedarray-copywithin': [SKIP],
