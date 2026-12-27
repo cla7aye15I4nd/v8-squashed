@@ -9,10 +9,12 @@
 // check and exits non-zero if any check failed.
 
 #include <dirent.h>
+#include <elf.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -47,6 +49,7 @@
 #include "experimental/redline/commands/selftest_modules.h"
 #include "experimental/redline/commands/selftest_selection.h"
 #include "experimental/redline/commands/selftest_self_diff.h"
+#include "experimental/redline/commands/selftest_syntax_invalid.h"
 #include "experimental/redline/commands/selftest_v8_wasm_gen.h"
 #include "experimental/redline/commands/selftest_wasm_builtins.h"
 #include "experimental/redline/commands/selftest_wasm_control.h"
@@ -471,6 +474,321 @@ void RunD8FlagProfileChecks(Checker* checker) {
       "random flags: a draw names each flag once, with the flags it needs",
       bad_draw.empty(), bad_draw);
 
+  // Non-Fuzzilli profiles pair `--cpu-profiler` with a sampling interval and
+  // omit both flags when `fixed_args` contains a sandbox flag.
+  {
+    std::string prof_err;
+    for (D8FlagProfile profile :
+         {D8FlagProfile::kMaglev, D8FlagProfile::kTurbolev,
+          D8FlagProfile::kRuntime}) {
+      bool saw_prof = false;
+      Random rng(77);
+      for (int i = 0; i < 400; i++) {
+        std::vector<std::string> flags = RandomD8Flags(rng, profile);
+        bool has_prof = false;
+        int64_t interval = -1;
+        for (const std::string& flag : flags) {
+          if (flag == "--cpu-profiler") {
+            has_prof = true;
+          } else if (name_of(flag) == "--cpu-profiler-sampling-interval") {
+            interval = value_of(flag);
+          }
+        }
+        if (has_prof) {
+          saw_prof = true;
+          if (interval < 10 || interval > 1000) {
+            prof_err = "interval out of range";
+            break;
+          }
+        } else if (interval >= 0) {
+          prof_err = "interval without --cpu-profiler";
+          break;
+        }
+      }
+      if (!saw_prof && prof_err.empty()) {
+        prof_err = std::string("missing --cpu-profiler in ") +
+                   D8FlagProfileName(profile);
+      }
+      for (const char* blocked :
+           {"--sandbox-fuzzing", "--sandbox_fuzzing", "--sandbox-testing",
+            "--sandbox-trap-fuzzing", "--run-as-sandbox-security-poc",
+            "--cpu-profiler", "--cpu-profiler-print"}) {
+        Random sbx_rng(91);
+        for (int i = 0; i < 400 && prof_err.empty(); i++) {
+          for (const std::string& flag :
+               RandomD8Flags(sbx_rng, profile, {blocked})) {
+            if (flag == "--cpu-profiler" || flag == "--cpu-profiler-print" ||
+                name_of(flag) == "--cpu-profiler-sampling-interval") {
+              prof_err = std::string("drew ") + flag + " with " + blocked;
+              break;
+            }
+          }
+        }
+      }
+    }
+    {
+      std::vector<std::string> san = {"--cpu_profiler", "--cpu-profiler-print",
+                                      "--cpu-profiler-sampling-interval=25"};
+      SanitizeD8Flags(&san, {"--run-as-sandbox-security-poc"});
+      if (!san.empty() && prof_err.empty()) {
+        prof_err = "SanitizeD8Flags kept profiler flag under sandbox";
+      }
+      std::vector<std::string> fixed_prof = {
+          "--cpu-profiler", "--cpu-profiler-sampling-interval=25"};
+      SanitizeD8Flags(&fixed_prof, {"--cpu-profiler-print"});
+      if (!fixed_prof.empty() && prof_err.empty()) {
+        prof_err = "SanitizeD8Flags kept profiler flag under fixed profiler";
+      }
+      std::vector<std::string> standalone = {
+          "--cpu-profiler-sampling-interval=10"};
+      SanitizeD8Flags(&standalone, {});
+      if (standalone.size() != 1 && prof_err.empty()) {
+        prof_err = "SanitizeD8Flags dropped standalone sampling interval";
+      }
+    }
+    if ((!IsAllowedTestFlag("--cpu-profiler") ||
+         !IsAllowedTestFlag("--cpu-profiler-sampling-interval=10") ||
+         IsAllowedTestFlag("--cpu-profiler-print")) &&
+        prof_err.empty()) {
+      prof_err = "IsAllowedTestFlag mismatch for --cpu-profiler flags";
+    }
+    checker->Check(
+        "random flags: `--cpu-profiler` pairs with interval and skips sandbox",
+        prof_err.empty(), prof_err);
+  }
+
+  // `RunProcess` with `working_dir` writes files only in that directory, and
+  // `ScopedTempDirectory` clears and removes entries without following links.
+  {
+    const char* marker = "redline_cwd_isolation_marker";
+    if (FileExists(marker)) {
+      checker->Info("RunProcess isolates working_dir",
+                    "skipped (marker already exists)");
+    } else {
+      ScopedTempDirectory external;
+      ScopedTempDirectory holder;
+      std::string err;
+      std::string saved_path;
+      bool ok = external.Create("redline-selftest-ext", &err) &&
+                holder.Create("redline-selftest-hold", &err);
+      const std::string ext_file = external.path() + "/keep";
+      if (ok) {
+        ScopedTempDirectory scratch;
+        ok = scratch.Create("redline-selftest-cwd", &err);
+        if (ok) {
+          saved_path = scratch.path();
+          ok = WriteStringToFile(ext_file, "ok", &err) &&
+               MakeDirectories(saved_path + "/sub", &err) &&
+               WriteStringToFile(saved_path + "/sub/inner", "x", &err) &&
+               symlink(external.path().c_str(),
+                       (saved_path + "/link").c_str()) == 0;
+        }
+        if (ok) {
+          const ProcessResult proc =
+              RunProcess("/bin/sh", {"-c", std::string(": > ") + marker},
+                         TargetOptions::InheritedEnvironment(), 5'000'000,
+                         kDefaultMaxStderr, saved_path);
+          const bool leaked = FileExists(marker);
+          if (leaked) {
+            std::remove(marker);
+          }
+          ok = proc.started && proc.exit_code == 0 &&
+               FileExists(saved_path + "/" + marker) && !leaked;
+          if (!ok) {
+            err = !proc.started ? proc.error
+                                : StringPrintf("exit=%d leaked=%d stderr=%s",
+                                               proc.exit_code, leaked ? 1 : 0,
+                                               proc.stderr_text.c_str());
+          }
+        }
+        if (ok) {
+          scratch.Clear();
+          struct stat link_st{};
+          ok = !FileExists(saved_path + "/" + marker) &&
+               !FileExists(saved_path + "/sub") &&
+               lstat((saved_path + "/link").c_str(), &link_st) != 0 &&
+               FileExists(ext_file);
+          if (!ok) {
+            err = "Clear failed or followed symlink";
+          }
+        }
+      }
+      if (ok) {
+        struct stat dir_st{};
+        if (lstat(saved_path.c_str(), &dir_st) == 0) {
+          ok = false;
+          err = "ScopedTempDirectory kept directory after scope";
+        }
+      }
+      if (ok) {
+        const std::string top_link = holder.path() + "/top_link";
+        struct stat top_st{};
+        ok = symlink(external.path().c_str(), top_link.c_str()) == 0;
+        if (ok) {
+          RemoveDirectoryContents(top_link);
+          RemoveDirectoryContents(top_link + "/");
+          RemoveDirectoryTree(top_link);
+          RemoveDirectoryTree(top_link + "/");
+          ok = FileExists(ext_file) && lstat(top_link.c_str(), &top_st) == 0 &&
+               S_ISLNK(top_st.st_mode);
+          if (!ok) {
+            err = "top-level directory symlink was followed";
+          }
+        }
+      }
+      checker->Check("RunProcess isolates working_dir", ok, err);
+    }
+  }
+
+  // Exercise the `fork` and `execve` fallback directly: working directory,
+  // swapped descriptors below `safe_base`, `src == dst` with `O_CLOEXEC`, and
+  // `errno` propagation for missing paths.
+  {
+    ScopedTempDirectory scratch;
+    std::string err;
+    bool ok = scratch.Create("redline-selftest-fork", &err);
+    char* empty_env[] = {nullptr};
+    auto read_all_and_reap = [](pid_t pid, int read_fd, std::string* out,
+                                int* status) {
+      char buf[256];
+      while (true) {
+        ssize_t n = read(read_fd, buf, sizeof(buf));
+        if (n > 0) {
+          out->append(buf, static_cast<size_t>(n));
+        } else if (n == 0 || errno != EINTR) {
+          break;
+        }
+      }
+      close(read_fd);
+      while (waitpid(pid, status, 0) < 0 && errno == EINTR) {
+      }
+    };
+    if (ok) {
+      int out_pipe[2] = {-1, -1};
+      ok = pipe2(out_pipe, O_CLOEXEC) == 0;
+      if (ok) {
+        char sh[] = "/bin/sh";
+        char flag_c[] = "-c";
+        char cmd[] = "pwd";
+        char* argv[] = {sh, flag_c, cmd, nullptr};
+        const FdRedirect redirects[] = {
+            {-1, STDIN_FILENO},
+            {out_pipe[1], STDOUT_FILENO},
+            {-1, STDERR_FILENO},
+        };
+        pid_t pid = 0;
+        const int rc = SpawnProcessInDirForkForTest(
+            sh, argv, empty_env, scratch.path().c_str(), redirects,
+            std::size(redirects), SignalReset::kPipeOnly, &pid);
+        close(out_pipe[1]);
+        if (rc != 0) {
+          close(out_pipe[0]);
+          ok = false;
+          err = StringPrintf("pwd spawn rc=%d", rc);
+        } else {
+          std::string out;
+          int status = 0;
+          read_all_and_reap(pid, out_pipe[0], &out, &status);
+          while (!out.empty() && out.back() == '\n') {
+            out.pop_back();
+          }
+          ok = WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+               out == AbsolutePath(scratch.path());
+          if (!ok) {
+            err = StringPrintf("pwd status=%d out=%s", status, out.c_str());
+          }
+        }
+      }
+    }
+    if (ok) {
+      int fds[3] = {-1, -1, -1};
+      const char* bytes[3] = {"A", "B", "C"};
+      for (int i = 0; i < 3 && ok; i++) {
+        int p[2] = {-1, -1};
+        if (pipe2(p, O_CLOEXEC) != 0) {
+          ok = false;
+          break;
+        }
+        const ssize_t wrote = write(p[1], bytes[i], 1);
+        close(p[1]);
+        if (wrote != 1) {
+          close(p[0]);
+          ok = false;
+          break;
+        }
+        int rfd = p[0];
+        if (rfd <= STDERR_FILENO) {
+          rfd = fcntl(rfd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+          close(p[0]);
+        }
+        if (rfd < 0) {
+          ok = false;
+          break;
+        }
+        fds[i] = rfd;
+      }
+      int out_pipe[2] = {-1, -1};
+      if (ok) {
+        ok = pipe2(out_pipe, O_CLOEXEC) == 0;
+      }
+      if (ok) {
+        std::string p0 = StringPrintf("/proc/self/fd/%d", fds[0]);
+        std::string p1 = StringPrintf("/proc/self/fd/%d", fds[1]);
+        std::string p2 = StringPrintf("/proc/self/fd/%d", fds[2]);
+        char cat[] = "/bin/cat";
+        char* argv[] = {cat, p0.data(), p1.data(), p2.data(), nullptr};
+        const FdRedirect redirects[] = {
+            {-1, STDIN_FILENO},  {out_pipe[1], STDOUT_FILENO},
+            {-1, STDERR_FILENO}, {fds[1], fds[0]},
+            {fds[0], fds[1]},    {fds[2], fds[2]},
+        };
+        pid_t pid = 0;
+        const int rc = SpawnProcessInDirForkForTest(
+            cat, argv, empty_env, scratch.path().c_str(), redirects,
+            std::size(redirects), SignalReset::kAll, &pid);
+        close(out_pipe[1]);
+        if (rc != 0) {
+          close(out_pipe[0]);
+          ok = false;
+          err = StringPrintf("cat spawn rc=%d", rc);
+        } else {
+          std::string out;
+          int status = 0;
+          read_all_and_reap(pid, out_pipe[0], &out, &status);
+          ok = WIFEXITED(status) && WEXITSTATUS(status) == 0 && out == "BAC";
+          if (!ok) {
+            err = StringPrintf("cat status=%d out=%s", status, out.c_str());
+          }
+        }
+      }
+      for (int fd : fds) {
+        if (fd >= 0) {
+          close(fd);
+        }
+      }
+    }
+    if (ok) {
+      char bin[] = "/bin/true";
+      char* argv[] = {bin, nullptr};
+      pid_t pid = 0;
+      const std::string missing_dir = scratch.path() + "/missing";
+      const int rc_dir = SpawnProcessInDirForkForTest(
+          bin, argv, empty_env, missing_dir.c_str(), nullptr, 0,
+          SignalReset::kPipeOnly, &pid);
+      std::string missing_bin = scratch.path() + "/no-such-bin";
+      char* bad_argv[] = {missing_bin.data(), nullptr};
+      const int rc_bin = SpawnProcessInDirForkForTest(
+          missing_bin.c_str(), bad_argv, empty_env, scratch.path().c_str(),
+          nullptr, 0, SignalReset::kPipeOnly, &pid);
+      if (rc_dir != ENOENT || rc_bin != ENOENT) {
+        ok = false;
+        err = StringPrintf("rc_dir=%d rc_bin=%d", rc_dir, rc_bin);
+      }
+    }
+    checker->Check("SpawnProcessInDirForkForTest handles cwd, fds, and errors",
+                   ok, err);
+  }
+
   // Fixed flags win in `fuzzilli`: sandbox mode suppresses non-sandbox draws,
   // and `SanitizeFuzzilliFixedClashes` drops flags that clash with fixed args.
   struct FuzzilliFixedCase {
@@ -652,6 +970,122 @@ void RunD8FlagProfileChecks(Checker* checker) {
                    top_no_fixed, top_no_turbofan, top_turbolev, top_no_maglev,
                    top_disabled, drawn_removed ? 1 : 0));
 
+  const bool set_trace = registry.Set("flags.compiler_trace", 1, &error);
+  auto check_trace_profile = [](D8FlagProfile profile,
+                                const std::vector<std::string>& fixed,
+                                std::string_view expected_prefix,
+                                std::string_view forbidden_prefix) {
+    Random rng(31);
+    for (int i = 0; i < 40; i++) {
+      const std::vector<std::string> drawn = RandomD8Flags(rng, profile, fixed);
+      bool saw_trace = false;
+      bool saw_forbidden = false;
+      bool saw_noconc = false;
+      bool saw_path = false;
+      bool saw_cfg = false;
+      bool saw_turbo = false;
+      bool saw_maglev = false;
+      for (const std::string& f : drawn) {
+        if (f == "--no-concurrent-recompilation") saw_noconc = true;
+        if (f == "--trace-turbo-path=/dev/null") saw_path = true;
+        if (f == "--trace-turbo-cfg-file=/dev/null") saw_cfg = true;
+        if (f == "--trace-turbo") saw_turbo = true;
+        if (f == "--trace-maglev") saw_maglev = true;
+        if (f.find('=') == std::string::npos) {
+          if (f.starts_with(expected_prefix)) saw_trace = true;
+          if (f.starts_with(forbidden_prefix)) saw_forbidden = true;
+        }
+      }
+      if (!saw_trace || saw_forbidden || !saw_noconc) return false;
+      if (saw_path != (saw_turbo || saw_maglev)) return false;
+      if (saw_cfg != saw_turbo) return false;
+    }
+    return true;
+  };
+  const bool trace_profiles_ok =
+      set_trace &&
+      check_trace_profile(D8FlagProfile::kTurbolev, {"--turbolev"},
+                          "--trace-turbo", "--trace-maglev") &&
+      check_trace_profile(D8FlagProfile::kMaglev, {"--no-turbofan"},
+                          "--trace-maglev", "--trace-turbo") &&
+      draws_any(D8FlagProfile::kRuntime, {"--trace-"}).empty() &&
+      draws_any(D8FlagProfile::kFuzzilli, {"--trace-"}).empty();
+  registry.Reset();
+  checker->Check(
+      "random flags: flags.compiler_trace draws guarded profile trace flags",
+      trace_profiles_ok, "");
+  // `--no-turbolev` and `--no-maglev` apply only in the `turbolev` profile
+  // when fixed flags allow them, and they strip tier-only flags.
+  auto count_flag = [](D8FlagProfile profile,
+                       const std::vector<std::string>& fixed,
+                       const char* target) {
+    Random rng(29);
+    int hits = 0;
+    for (int i = 0; i < 40; ++i) {
+      for (const std::string& flag : RandomD8Flags(rng, profile, fixed)) {
+        if (flag == target) {
+          ++hits;
+          break;
+        }
+      }
+    }
+    return hits;
+  };
+  const bool set_tier_off =
+      registry.Set("flags.no_turbolev", 1, &error) &&
+      registry.Set("flags.no_maglev", 1, &error) &&
+      registry.Set("flags.no_turbolev_untagged_phis", 1, &error) &&
+      registry.Set("flags.maglev_range_verification", 1, &error) &&
+      registry.Set("flags.always_osr_from_maglev", 1, &error);
+  const int ntl_free =
+      count_flag(D8FlagProfile::kTurbolev, {}, "--no-turbolev");
+  const int ntl_with_tl =
+      count_flag(D8FlagProfile::kTurbolev, {"--turbolev"}, "--no-turbolev");
+  const int ntl_with_tlf = count_flag(D8FlagProfile::kTurbolev,
+                                      {"--turbolev-future"}, "--no-turbolev");
+  const int ntl_stripped_phi =
+      count_flag(D8FlagProfile::kTurbolev, {}, "--no-turbolev-untagged-phis");
+  const int ntl_stripped_range =
+      count_flag(D8FlagProfile::kTurbolev, {"--no-turbolev"},
+                 "--maglev-range-verification");
+  const int nm_free = count_flag(D8FlagProfile::kTurbolev, {}, "--no-maglev");
+  const int nm_with_m =
+      count_flag(D8FlagProfile::kTurbolev, {"--maglev"}, "--no-maglev");
+  const int nm_stripped_osr =
+      count_flag(D8FlagProfile::kTurbolev, {}, "--always-osr-from-maglev");
+  const int nm_in_maglev =
+      count_flag(D8FlagProfile::kMaglev, {}, "--no-maglev");
+  std::vector<std::string> sanitized = {"--turbolev", "--turbolev-future",
+                                        "--maglev-disable-builtin-reducers"};
+  SanitizeD8Flags(&sanitized, {"--no-turbolev", "--no-maglev"});
+  std::vector<std::string> drawn_tlf = {"--no-turbolev", "--turbolev-future",
+                                        "--no-maglev-range-analysis"};
+  SanitizeD8Flags(&drawn_tlf);
+  std::vector<std::string> drawn_ntl = {"--no-turbolev",
+                                        "--no-maglev-range-analysis"};
+  SanitizeD8Flags(&drawn_ntl);
+  std::vector<std::string> drawn_nm = {
+      "--no-maglev", "--optimize-maglev-optimizes-to-turbofan"};
+  SanitizeD8Flags(&drawn_nm);
+  registry.Reset();
+  const bool drawn_ok =
+      drawn_tlf == std::vector<std::string>{"--turbolev-future",
+                                            "--no-maglev-range-analysis"} &&
+      drawn_ntl == std::vector<std::string>{"--no-turbolev"} &&
+      drawn_nm == std::vector<std::string>{"--no-maglev"};
+  checker->Check(
+      "random flags: --no-turbolev and --no-maglev obey fixed flags and strip "
+      "tier-only flags",
+      set_tier_off && ntl_free == 40 && ntl_with_tl == 0 && ntl_with_tlf == 0 &&
+          ntl_stripped_phi == 0 && ntl_stripped_range == 0 && nm_free == 40 &&
+          nm_with_m == 0 && nm_stripped_osr == 0 && nm_in_maglev == 0 &&
+          sanitized.empty() && drawn_ok,
+      StringPrintf("ntl=%d tl=%d tlf=%d phi=%d range=%d nm=%d m=%d osr=%d "
+                   "mag=%d san=%zu drawn=%d",
+                   ntl_free, ntl_with_tl, ntl_with_tlf, ntl_stripped_phi,
+                   ntl_stripped_range, nm_free, nm_with_m, nm_stripped_osr,
+                   nm_in_maglev, sanitized.size(), drawn_ok ? 1 : 0));
+
   // `redline flags` draws reproducible flag sets and stops when random `d8`
   // flags are off.
   auto run_flags = [](std::initializer_list<const char*> args,
@@ -662,13 +1096,16 @@ void RunD8FlagProfileChecks(Checker* checker) {
         Flags::Parse(static_cast<int>(argv.size()), argv.data(), 2);
     return DrawD8FlagLines(parsed_flags, out, err);
   };
-  std::vector<std::string> maglev_lines, maglev_again, turbolev_lines,
-      fuzzilli_lines, wasm_lines, runtime_lines, builtins_lines, bad_out;
+  std::vector<std::string> maglev_lines, maglev_again, turbofan_lines,
+      turbolev_lines, fuzzilli_lines, wasm_lines, runtime_lines, builtins_lines,
+      bad_out;
   std::string flags_err, bad_err, disabled_err;
   const bool maglev_ok = run_flags({"--preset=maglev", "--n=20", "--seed=7"},
                                    &maglev_lines, &flags_err) &&
                          run_flags({"--preset=maglev", "--n=20", "--seed=7"},
                                    &maglev_again, &flags_err);
+  const bool turbofan_ok = run_flags(
+      {"--preset=turbofan", "--n=20", "--seed=7"}, &turbofan_lines, &flags_err);
   const bool turbolev_ok = run_flags(
       {"--preset=turbolev", "--n=20", "--seed=7"}, &turbolev_lines, &flags_err);
   const bool fuzzilli_ok = run_flags(
@@ -707,6 +1144,13 @@ void RunD8FlagProfileChecks(Checker* checker) {
       return l.find(text) != std::string::npos;
     });
   };
+  auto any_line_has_flag = [](const std::vector<std::string>& lines,
+                              std::string_view flag) {
+    return std::any_of(lines.begin(), lines.end(), [&](const std::string& l) {
+      const std::string padded = " " + l + " ";
+      return padded.find(" " + std::string(flag) + " ") != std::string::npos;
+    });
+  };
   checker->Check(
       "random flags: the wasm, runtime and builtins presets draw their "
       "profiles",
@@ -719,13 +1163,80 @@ void RunD8FlagProfileChecks(Checker* checker) {
       flags_err);
   checker->Check(
       "random flags: the flags command draws preset flag sets",
-      maglev_ok && turbolev_ok && fuzzilli_ok && bad_rejected &&
+      maglev_ok && turbofan_ok && turbolev_ok && fuzzilli_ok && bad_rejected &&
           disabled_rejected && maglev_lines.size() == 20 &&
-          turbolev_lines.size() == 20 && fuzzilli_lines.size() == 20 &&
-          maglev_lines == maglev_again && maglev_lines != turbolev_lines &&
-          fuzzilli_lines != turbolev_lines && saw_top_tier &&
+          turbofan_lines.size() == 20 && turbolev_lines.size() == 20 &&
+          fuzzilli_lines.size() == 20 && maglev_lines == maglev_again &&
+          maglev_lines != turbolev_lines && fuzzilli_lines != turbolev_lines &&
+          !any_line_has_flag(turbofan_lines, "--no-turbolev") &&
+          !any_line_has_flag(turbofan_lines, "--maglev-range-verification") &&
+          !any_line_has_flag(turbolev_lines, "--no-turbolev") && saw_top_tier &&
           saw_turbolev_flag && saw_fuzzilli_tier,
       flags_err);
+
+  std::vector<std::string> tsan_lines;
+  std::string tsan_flags_err;
+  std::string tsan_load_err;
+  const bool tsan_ran = run_flags({"--preset=tsan", "--n=40", "--seed=11"},
+                                  &tsan_lines, &tsan_flags_err);
+  FuzzConfig tsan_cfg;
+  const char* tsan_argv[] = {"redline", "fuzz", "--preset=tsan"};
+  const bool tsan_loaded =
+      FuzzConfig::Load(Flags::Parse(3, tsan_argv, 2), &tsan_cfg, &tsan_load_err,
+                       /*for_run=*/false);
+  const std::string tsan_err =
+      !tsan_flags_err.empty() ? tsan_flags_err : tsan_load_err;
+  registry.Reset();
+  const bool has_tsan_opts = std::any_of(
+      tsan_cfg.target.extra_env.begin(), tsan_cfg.target.extra_env.end(),
+      [](const auto& kv) {
+        return kv.first == "TSAN_OPTIONS" &&
+               kv.second.find("halt_on_error=1") != std::string::npos &&
+               kv.second.find("abort_on_error=1") != std::string::npos;
+      });
+  const bool has_pool =
+      std::find(tsan_cfg.target.args.begin(), tsan_cfg.target.args.end(),
+                "--thread-pool-size=4") != tsan_cfg.target.args.end();
+  const bool has_sci =
+      std::find(tsan_cfg.target.args.begin(), tsan_cfg.target.args.end(),
+                "--stress-concurrent-inlining") != tsan_cfg.target.args.end();
+  checker->Check(
+      "random flags: the tsan preset keeps threads active and sets TSan env",
+      tsan_ran && tsan_loaded && tsan_lines.size() == 40 &&
+          !any_line_has(tsan_lines, "--single-threaded") &&
+          tsan_cfg.allow_no_dcheck && has_tsan_opts && has_pool && has_sci,
+      tsan_err);
+
+  const std::vector<std::pair<std::string, std::string>> merged =
+      TargetOptions::MergeEnvironment(
+          {{"PATH", "/usr/bin"},
+           {"TSAN_OPTIONS", "external_symbolizer_path=/sym"}},
+          {{"TSAN_OPTIONS", "halt_on_error=1:abort_on_error=1"},
+           {"PATH", "/custom"},
+           {"EXTRA", "1"}});
+  const bool merge_ok =
+      merged.size() == 3 && merged[0].first == "PATH" &&
+      merged[0].second == "/custom" && merged[1].first == "TSAN_OPTIONS" &&
+      merged[1].second ==
+          "external_symbolizer_path=/sym:halt_on_error=1:abort_on_error=1" &&
+      merged[2].first == "EXTRA" && merged[2].second == "1";
+  TargetOptions shm_opts;
+  shm_opts.extra_env = {{"SHM_ID", "override"}, {"CUSTOM", "ok"}};
+  const ReprlChild::Options reprl_opts = shm_opts.ToReprlOptions("expected");
+  const bool shm_ok =
+      std::any_of(reprl_opts.env.begin(), reprl_opts.env.end(),
+                  [](const auto& kv) {
+                    return kv.first == "SHM_ID" && kv.second == "expected";
+                  }) &&
+      std::none_of(reprl_opts.env.begin(), reprl_opts.env.end(),
+                   [](const auto& kv) {
+                     return kv.first == "SHM_ID" && kv.second == "override";
+                   });
+  checker->Check(
+      "target options: MergeEnvironment overrides keys, joins sanitizer "
+      "options, and keeps SHM_ID",
+      merge_ok && shm_ok,
+      (merge_ok && shm_ok) ? "" : "unexpected merged environment");
 }
 
 // Offline: crash signatures. A recursion that overflows the stack must get
@@ -916,6 +1427,371 @@ void RunCrashSignatureChecks(Checker* checker) {
               "sig11 SEGV_MAPERR v8::internal::Foo::operator/" &&
           op_div_asan.text == "sig11 SEGV_MAPERR v8::internal::Foo::operator/",
       non_frame.text + " | " + op_div_tsan.text + " | " + op_div_asan.text);
+
+  // Synthetic `UBSan` and diagnostic `CFI` report texts.
+  const CrashSignature ubsan_sym = CrashSignature::FromOutput(
+      6, 0,
+      "../../src/math.cpp:42:10: runtime error: shift exponent 64 is too "
+      "large for 64-bit type 'uint64_t'\n"
+      "    #0 0x55551000 in sample::Calc::Shift(int) src/math.cpp:42:10\n"
+      "SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior "
+      "../../src/math.cpp:42:10\n"
+      "Received signal 6\n");
+  const CrashSignature ubsan_typed = CrashSignature::FromOutput(
+      6, 0,
+      "../../src/math.cpp:42:10: runtime error: shift exponent 68 is too "
+      "large for 64-bit type 'uint64_t'\n"
+      "    #0 __ubsan_handle_shift_out_of_bounds ubsan.cpp:1:1\n"
+      "    #1 0x55552000 in sample::Calc::Shift(int) src/math.cpp:42:10\n"
+      "SUMMARY: UndefinedBehaviorSanitizer: invalid-shift-exponent "
+      "../../src/math.cpp:42:10\n");
+  checker->Check(
+      "crash signature: `UBSan` matches across generic and typed summaries",
+      ubsan_sym.text == "ubsan invalid-shift-exponent sample::Calc::Shift" &&
+          ubsan_sym == ubsan_typed,
+      ubsan_sym.text + " | " + ubsan_typed.text);
+
+  const CrashSignature ubsan_unsym = CrashSignature::FromOutput(
+      6, 0,
+      "../../src/math.cpp:42:10: runtime error: shift exponent 64 is too "
+      "large for 64-bit type 'uint64_t'\n"
+      "==100==WARNING: invalid path to external symbolizer!\n"
+      "    #0 0x55551000 (/tmp/d8+0x1000)\n"
+      "SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior "
+      "../../src/math.cpp:42:10\n"
+      "Received signal 6\n"
+      "==== C stack trace ===============================\n"
+      "./d8(__ubsan_handle_shift_out_of_bounds+0x10) [0x10]\n"
+      "./d8(_ZN6sample6Caller3RunEv+0x20) [0x20]\n");
+  checker->Check(
+      "crash signature: unsymbolized `UBSan` uses `file:line` not C trace",
+      ubsan_unsym.text == "ubsan invalid-shift-exponent math.cpp:42",
+      ubsan_unsym.text);
+
+  const CrashSignature cfi_cast_a = CrashSignature::FromOutput(
+      6, 0,
+      "../../src/node.cc:88:12: runtime error: control flow integrity check "
+      "for type 'sample::Derived' failed during base-to-derived cast "
+      "(vtable address 0x555500001000)\n"
+      "0x555500001000: note: vtable is of type 'sample::Base'\n"
+      "    #0 0x55553000 in sample::Node::Wrap(sample::Base&) "
+      "src/node.cc:88:12\n"
+      "SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior "
+      "../../src/node.cc:88:12\n");
+  const CrashSignature cfi_cast_b = CrashSignature::FromOutput(
+      6, 0,
+      "../../src/node.cc:88:12: runtime error: control flow integrity check "
+      "for type 'sample::Derived' failed during base-to-derived cast "
+      "(vtable address 0x7fff00009000)\n"
+      "    #0 0x7fff4000 in sample::Node::Wrap(sample::Base&) "
+      "src/node.cc:88:12\n"
+      "SUMMARY: UndefinedBehaviorSanitizer: cfi-derived-cast "
+      "../../src/node.cc:88:12\n");
+  const CrashSignature cfi_icall = CrashSignature::FromOutput(
+      6, 0,
+      "../../src/dispatch.cc:19:5: runtime error: control flow integrity "
+      "check for type 'void (int)' failed during indirect function call\n"
+      "SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior "
+      "../../src/dispatch.cc:19:5\n");
+  const CrashSignature cfi_summary_only = CrashSignature::FromOutput(
+      6, 0,
+      "SUMMARY: UndefinedBehaviorSanitizer: cfi-unrelated-cast "
+      "../../src/alloc.h:66:10\n");
+  checker->Check(
+      "crash signature: `CFI` strips vtable addresses and falls back to "
+      "`file:line`",
+      cfi_cast_a.text == "cfi derived-cast sample::Node::Wrap" &&
+          cfi_cast_a == cfi_cast_b &&
+          cfi_icall.text == "cfi icall dispatch.cc:19" &&
+          cfi_summary_only.text == "cfi unrelated-cast alloc.h:66",
+      cfi_cast_a.text + " | " + cfi_cast_b.text + " | " + cfi_icall.text +
+          " | " + cfi_summary_only.text);
+
+  const CrashSignature ubsan_err = CrashSignature::FromOutput(
+      11, 0,
+      "ERROR: UndefinedBehaviorSanitizer: SEGV on unknown address 0x0\n"
+      "    #0 0x5555 in sample::Crash() src/crash.cc:5:1\n");
+  const CrashSignature spoof = CrashSignature::FromOutput(
+      11, 0,
+      "fuzzcode.js:1: runtime error: shift exponent 64 is too large\n"
+      "plain: runtime error: division by zero\n"
+      "Received signal 11 SEGV_MAPERR 0000\n");
+  const CrashSignature sig_ubsan_noise = CrashSignature::FromOutput(
+      6, 0,
+      "Received signal 6\n"
+      "./d8(__ubsan_handle_type_mismatch_v1+0x10) [0x10]\n"
+      "./d8(__cfi_slowpath+0x20) [0x20]\n"
+      "./d8(_ZN6sample4LeafEv+0x30) [0x30]\n");
+  checker->Check(
+      "crash signature: tags `UBSan` `ERROR`, ignores JS text, skips noise",
+      ubsan_err.text == "ubsan SEGV sample::Crash" &&
+          spoof.text == "sig11 SEGV_MAPERR" &&
+          sig_ubsan_noise.text == "sig6 sample::Leaf",
+      ubsan_err.text + " | " + spoof.text + " | " + sig_ubsan_noise.text);
+
+  const CrashSignature two_reports = CrashSignature::FromOutput(
+      6, 0,
+      "../../src/a.cpp:10:2: runtime error: shift exponent 64 is too large\n"
+      "../../src/b.cpp:20:4: runtime error: control flow integrity check "
+      "failed during indirect function call\n"
+      "SUMMARY: UndefinedBehaviorSanitizer: cfi-icall ../../src/b.cpp:20:4\n");
+  const CrashSignature bare_cfi = CrashSignature::FromOutput(
+      6, 0, "SUMMARY: UndefinedBehaviorSanitizer: cfi- ../../src/c.cpp:3:1\n");
+  const CrashSignature spoof_then_summary = CrashSignature::FromOutput(
+      6, 0,
+      "fuzzcode.js:1: runtime error: plain text\n"
+      "SUMMARY: UndefinedBehaviorSanitizer: cfi-vcall ../../src/d.cpp:9:1\n");
+  checker->Check(
+      "crash signature: keeps `UBSan` report boundaries and rejects empty "
+      "`cfi-`",
+      two_reports.text == "ubsan invalid-shift-exponent a.cpp:10" &&
+          bare_cfi.text == "ubsan cfi- c.cpp:3" &&
+          spoof_then_summary.text == "cfi vcall d.cpp:9",
+      two_reports.text + " | " + bare_cfi.text + " | " +
+          spoof_then_summary.text);
+
+  const CrashSignature div_zero = CrashSignature::FromOutput(
+      6, 0, "../../src/d.cpp:7:1: runtime error: division by zero\n");
+  const CrashSignature neg_signed = CrashSignature::FromOutput(
+      6, 0,
+      "../../src/d.cpp:8:1: runtime error: negation of -2147483648 cannot be "
+      "represented in type 'int'; cast to an unsigned type to negate this "
+      "value to itself\n");
+  const CrashSignature neg_unsigned = CrashSignature::FromOutput(
+      6, 0,
+      "../../src/d.cpp:9:1: runtime error: negation of 1 cannot be "
+      "represented in type 'unsigned int'\n");
+  const CrashSignature local_oob = CrashSignature::FromOutput(
+      6, 0, "../../src/d.cpp:10:1: runtime error: access out of bounds\n");
+  const CrashSignature unsym_addr = CrashSignature::FromOutput(
+      6, 0,
+      "<unknown>: runtime error: shift exponent 64 is too large\n"
+      "SUMMARY: UndefinedBehaviorSanitizer: invalid-shift-exponent "
+      "../../src/u.cpp:12:1\n");
+  const CrashSignature unsym_no_summary =
+      CrashSignature::FromOutput(11, 0,
+                                 "0x1234: runtime error: division by zero\n"
+                                 "Received signal 11 SEGV_MAPERR 0000\n");
+  const CrashSignature trailing_slash =
+      CrashSignature::FromOutput(11, 0,
+                                 "src/:12:3: runtime error: division by zero\n"
+                                 "Received signal 11 SEGV_MAPERR 0000\n");
+  const CrashSignature error_beats_ubsan = CrashSignature::FromOutput(
+      11, 0,
+      "../../src/a.cpp:1:1: runtime error: division by zero\n"
+      "ERROR: AddressSanitizer: SEGV on unknown address 0x0\n"
+      "    #0 0x1000 in sample::Boom() src/b.cpp:2:1\n");
+  const CrashSignature spoof_then_frame = CrashSignature::FromOutput(
+      6, 0,
+      "fuzzcode.js:1: runtime error: plain text\n"
+      "    #0 0x2000 in sample::Target() src/t.cpp:4:1\n"
+      "SUMMARY: UndefinedBehaviorSanitizer: cfi-vcall ../../src/t.cpp:4:1\n");
+  checker->Check(
+      "crash signature: aligns `UBSan` kinds and edge boundaries",
+      div_zero.text == "ubsan integer-divide-by-zero d.cpp:7" &&
+          neg_signed.text == "ubsan signed-integer-overflow d.cpp:8" &&
+          neg_unsigned.text == "ubsan unsigned-integer-overflow d.cpp:9" &&
+          local_oob.text == "ubsan local-out-of-bounds d.cpp:10" &&
+          unsym_addr.text == "ubsan invalid-shift-exponent u.cpp:12" &&
+          unsym_no_summary.text == "sig11 SEGV_MAPERR" &&
+          trailing_slash.text == "sig11 SEGV_MAPERR" &&
+          error_beats_ubsan.text == "asan SEGV sample::Boom" &&
+          spoof_then_frame.text == "cfi vcall sample::Target",
+      div_zero.text + " | " + neg_signed.text + " | " + neg_unsigned.text +
+          " | " + local_oob.text + " | " + unsym_addr.text + " | " +
+          trailing_slash.text + " | " + error_beats_ubsan.text + " | " +
+          spoof_then_frame.text);
+}
+
+// Offline: `TargetOptions` sanitizer defaults and override rules. Runs before
+// `InitializeV8()` and worker threads start, so `setenv` and `unsetenv` stay
+// single-threaded.
+void RunTargetOptionsEnvChecks(Checker* checker) {
+  struct ScopedEnv {
+    const char* name;
+    bool had = false;
+    std::string old;
+    explicit ScopedEnv(const char* key) : name(key) {
+      if (const char* v = getenv(key); v != nullptr) {
+        had = true;
+        old = v;
+      }
+    }
+    ~ScopedEnv() {
+      if (had) {
+        setenv(name, old.c_str(), 1);
+      } else {
+        unsetenv(name);
+      }
+    }
+  };
+  auto write_elf = [](const std::string& path,
+                      std::initializer_list<const char*> names) {
+    std::string strtab(1, '\0');
+    std::vector<Elf64_Sym> syms(1);
+    for (const char* name : names) {
+      Elf64_Sym sym{};
+      sym.st_name = static_cast<Elf64_Word>(strtab.size());
+      strtab.append(name);
+      strtab.push_back('\0');
+      syms.push_back(sym);
+    }
+    const size_t sh_off = sizeof(Elf64_Ehdr);
+    const size_t sym_off = sh_off + 3 * sizeof(Elf64_Shdr);
+    const size_t str_off = sym_off + syms.size() * sizeof(Elf64_Sym);
+    Elf64_Ehdr ehdr{};
+    memcpy(ehdr.e_ident, ELFMAG, SELFMAG);
+    ehdr.e_ident[EI_CLASS] = ELFCLASS64;
+    ehdr.e_ident[EI_DATA] = ELFDATA2LSB;
+    ehdr.e_ident[EI_VERSION] = EV_CURRENT;
+    ehdr.e_shentsize = sizeof(Elf64_Shdr);
+    ehdr.e_shoff = sh_off;
+    ehdr.e_shnum = 3;
+    Elf64_Shdr shdrs[3]{};
+    shdrs[1].sh_type = SHT_DYNSYM;
+    shdrs[1].sh_offset = sym_off;
+    shdrs[1].sh_size = syms.size() * sizeof(Elf64_Sym);
+    shdrs[1].sh_link = 2;
+    shdrs[1].sh_entsize = sizeof(Elf64_Sym);
+    shdrs[2].sh_type = SHT_STRTAB;
+    shdrs[2].sh_offset = str_off;
+    shdrs[2].sh_size = strtab.size();
+    const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return false;
+    bool ok =
+        write(fd, &ehdr, sizeof(ehdr)) == static_cast<ssize_t>(sizeof(ehdr)) &&
+        write(fd, shdrs, sizeof(shdrs)) ==
+            static_cast<ssize_t>(sizeof(shdrs)) &&
+        write(fd, syms.data(), shdrs[1].sh_size) ==
+            static_cast<ssize_t>(shdrs[1].sh_size) &&
+        write(fd, strtab.data(), strtab.size()) ==
+            static_cast<ssize_t>(strtab.size());
+    close(fd);
+    return ok;
+  };
+  auto count_and_get =
+      [](const std::vector<std::pair<std::string, std::string>>& env,
+         std::string_view key, std::string* value) {
+        int count = 0;
+        value->clear();
+        for (const auto& [k, v] : env) {
+          if (k == key) {
+            if (count == 0) {
+              *value = v;
+            }
+            count++;
+          }
+        }
+        return count;
+      };
+  char dir_tpl[] = "/tmp/redline-env-test.XXXXXX";
+  char* dir = mkdtemp(dir_tpl);
+  const std::string base_dir = dir != nullptr ? std::string(dir) : "";
+  const std::string plain_elf = base_dir + "/plain";
+  const std::string ubsan_elf = base_dir + "/ubsan";
+  const std::string asan_elf = base_dir + "/asan";
+  const bool wrote =
+      dir != nullptr && write_elf(plain_elf, {"main"}) &&
+      write_elf(ubsan_elf, {"__ubsan_handle_cfi_check_fail"}) &&
+      write_elf(asan_elf, {"__asan_init", "__ubsan_default_options"});
+
+  ScopedEnv save_ubsan("UBSAN_OPTIONS");
+  ScopedEnv save_cfi("CFI_OPTIONS");
+  ScopedEnv save_asan("ASAN_OPTIONS");
+  ScopedEnv save_tsan("TSAN_OPTIONS");
+  ScopedEnv save_msan("MSAN_OPTIONS");
+  ScopedEnv save_lsan("LSAN_OPTIONS");
+  unsetenv("UBSAN_OPTIONS");
+  unsetenv("ASAN_OPTIONS");
+  unsetenv("TSAN_OPTIONS");
+  unsetenv("MSAN_OPTIONS");
+  unsetenv("LSAN_OPTIONS");
+  setenv("CFI_OPTIONS", "verbosity=1", 1);
+
+  const std::string kLocal =
+      "halt_on_error=1:print_stacktrace=1:report_error_type=1";
+  const std::string kStandalone = kLocal + ":abort_on_error=1";
+
+  TargetOptions opts;
+  opts.executable = plain_elf;
+  std::string ubsan;
+  std::string cfi;
+  auto plain = opts.PlainEnvironment();
+  const bool plain_untouched =
+      count_and_get(plain, "UBSAN_OPTIONS", &ubsan) == 0 &&
+      count_and_get(plain, "CFI_OPTIONS", &cfi) == 1 && cfi == "verbosity=1";
+
+  opts.executable = ubsan_elf;
+  plain = opts.PlainEnvironment();
+  const bool standalone_ok =
+      count_and_get(plain, "UBSAN_OPTIONS", &ubsan) == 1 &&
+      ubsan == kStandalone;
+
+  setenv("UBSAN_OPTIONS", "", 1);
+  plain = opts.PlainEnvironment();
+  const bool empty_ok = count_and_get(plain, "UBSAN_OPTIONS", &ubsan) == 1 &&
+                        ubsan == kStandalone;
+
+  setenv("UBSAN_OPTIONS", "suppressions=/tmp/a", 1);
+  plain = opts.PlainEnvironment();
+  const bool inherited_merged =
+      count_and_get(plain, "UBSAN_OPTIONS", &ubsan) == 1 &&
+      ubsan == kStandalone + ":suppressions=/tmp/a";
+
+  opts.extra_env = {{"UBSAN_OPTIONS", "suppressions=/tmp/b"},
+                    {"UBSAN_OPTIONS", "halt_on_error=0"},
+                    {"SHM_ID", "ignored"}};
+  auto reprl = opts.ToReprlOptions("real_shm");
+  std::string shm;
+  const bool extra_overrides =
+      count_and_get(reprl.env, "UBSAN_OPTIONS", &ubsan) == 1 &&
+      ubsan == kStandalone +
+                   ":suppressions=/tmp/a:suppressions=/tmp/b:halt_on_error=0" &&
+      count_and_get(reprl.env, "SHM_ID", &shm) == 1 && shm == "real_shm";
+
+  checker->Check(
+      "target env: gates `UBSAN_OPTIONS` defaults and overrides without "
+      "duplicates",
+      wrote && plain_untouched && standalone_ok && empty_ok &&
+          inherited_merged && extra_overrides,
+      ubsan + " | shm=" + shm);
+
+  unsetenv("UBSAN_OPTIONS");
+  opts.extra_env.clear();
+  opts.executable = asan_elf;
+  plain = opts.PlainEnvironment();
+  const bool asan_no_abort =
+      count_and_get(plain, "UBSAN_OPTIONS", &ubsan) == 1 && ubsan == kLocal;
+
+  opts.executable = ubsan_elf;
+  setenv("CFI_OPTIONS", "abort_on_error=0", 1);
+  plain = opts.PlainEnvironment();
+  const bool cfi_blocks_abort =
+      count_and_get(plain, "UBSAN_OPTIONS", &ubsan) == 1 && ubsan == kLocal;
+
+  setenv("CFI_OPTIONS", "suppressions='/tmp/abort_on_error=0'", 1);
+  plain = opts.PlainEnvironment();
+  const bool quoted_ignored =
+      count_and_get(plain, "UBSAN_OPTIONS", &ubsan) == 1 &&
+      ubsan == kStandalone;
+
+  setenv("ASAN_OPTIONS", "abort_on_error=0", 1);
+  plain = opts.PlainEnvironment();
+  const bool asan_env_blocks_abort =
+      count_and_get(plain, "UBSAN_OPTIONS", &ubsan) == 1 && ubsan == kLocal;
+
+  checker->Check(
+      "target env: avoids clobbering `abort_on_error` across sanitizers",
+      asan_no_abort && cfi_blocks_abort && quoted_ignored &&
+          asan_env_blocks_abort,
+      ubsan);
+
+  if (dir != nullptr) {
+    unlink(plain_elf.c_str());
+    unlink(ubsan_elf.c_str());
+    unlink(asan_elf.c_str());
+    rmdir(dir);
+  }
 }
 
 // Offline: the d8 bundle of a state-dependent crash (MakeReprlBundle).
@@ -4380,6 +5256,8 @@ void RunImportAllFuzzPhaseCheck(Checker* checker) {
           "--no-value-prefix",
           "--mutator-weights=CodeGen=1",
           "--generator-weights=IntegerDecl=1",
+          // Keep the fake target alive so respawns do not reset `counts`.
+          "--max-execs-before-respawn=0",
           "--max-execs=12",
       };
       std::vector<const char*> argv;
@@ -4712,9 +5590,13 @@ void RunIsolateRespawnTargetChecks(Checker* checker,
         const std::string args_flag = "--d8-args=" + args;
         const std::string imp_flag = "--import=" + imp_dir;
         const std::string out_flag = "--out=" + dir + "/out";
+        // Keep FunctionCall from declaring hoisted `var` bindings that can
+        // throw `TypeError` before initialization on unrelated builds.
         const std::string tunable_flag = StringPrintf(
-            "--tunable=salvage.chance=0,target.respawn_after_isolate_mutation=%"
-            "d",
+            "--tunable=salvage.chance=0,"
+            "generators.FunctionCall.declare_chance=0,"
+            "generators.FunctionCall.untyped_callee_chance=0,"
+            "target.respawn_after_isolate_mutation=%d",
             tunable_val);
         std::vector<std::string> storage = {
             "redline",
@@ -6477,6 +7359,272 @@ void RunReplayPreludeTargetCheck(Checker* checker,
 // Offline: the `// Flags:` lines of imported tests and the denylist of the
 // js_fuzzer of V8. Also the d8 trials, the flag pools and the flag blacklist.
 // Also the second start of a target process without its random flags.
+// Offline: allowlist, guards, blacklist handling, and repro-flag redirect
+// preservation for compiler trace `d8` flags.
+void RunCompilerTraceFlagChecks(Checker* checker) {
+  const bool compiler_trace_allow_ok =
+      IsAllowedTestFlag("--trace-turbo") &&
+      IsAllowedTestFlag("--trace_turbo") &&
+      IsAllowedTestFlag("--trace-turbo-graph") &&
+      IsAllowedTestFlag("--trace-maglev") &&
+      IsAllowedTestFlag("--trace-turbolev-escape-analysis") &&
+      IsAllowedTestFlag("--no-trace-turbo") &&
+      !IsAllowedTestFlag("--trace-turbolev-graph-building") &&
+      !IsAllowedTestFlag("--trace-turbo-stack-accesses") &&
+      !IsAllowedTestFlag("--trace-turbo-trimming") &&
+      !IsAllowedTestFlag("--trace-turbo-unknown") &&
+      !IsAllowedTestFlag("--trace-turbo=1") &&
+      !IsAllowedTestFlag("--trace-turbo-path") &&
+      !IsAllowedTestFlag("--trace-turbo-path=/tmp/out") &&
+      !IsAllowedTestFlag("--trace-turbo-path=/dev/null") &&
+      !IsAllowedTestFlag("--trace-turbo-cfg-file=/tmp/t.cfg") &&
+      !IsAllowedTestFlag("--trace-turbo-file-prefix=x") &&
+      !IsAllowedTestFlag("--trace-turbo-filter=foo") &&
+      !IsAllowedTestFlag("--trace-maglev-file-prefix=x") &&
+      !IsAllowedTestFlag("--trace-turbo-types") &&
+      !IsAllowedTestFlag("--trace-path=/tmp/v8.json") &&
+      !IsAllowedTestFlag("--trace-config=/tmp/c.json") &&
+      !IsAllowedTestFlag("--trace-gc") && !IsAllowedTestFlag("--trace-opt");
+  std::vector<std::string> trace_rejected;
+  const std::vector<std::string> trace_stored = SanitizeTestFlags(
+      {"--turbolev", "--trace_turbo", "--trace-turbo-path=/tmp/x"},
+      &trace_rejected);
+  const bool trace_stored_ok =
+      trace_stored == std::vector<std::string>{"--turbolev", "--trace-turbo"} &&
+      trace_rejected == std::vector<std::string>{"--trace-turbo-path=/tmp/x"};
+  checker->Check(
+      "test flags: boolean compiler trace flags are allowed and stored "
+      "without path values",
+      compiler_trace_allow_ok && trace_stored_ok, "");
+
+  auto has_flag = [](const std::vector<std::string>& list,
+                     std::string_view value) {
+    return std::find(list.begin(), list.end(), value) != list.end();
+  };
+  std::vector<std::string> turbo_guarded = {"--trace-turbo",
+                                            "--stress-concurrent-inlining",
+                                            "--trace-turbo-path=/tmp/evil"};
+  SanitizeD8Flags(&turbo_guarded);
+  std::vector<std::string> maglev_guarded = {"--trace-maglev"};
+  SanitizeD8Flags(&maglev_guarded);
+  std::vector<std::string> graph_guarded = {"--trace-turbo-graph"};
+  SanitizeD8Flags(&graph_guarded);
+  auto sanitize_copy = [](std::vector<std::string> flags,
+                          const std::vector<std::string>& fixed = {}) {
+    SanitizeD8Flags(&flags, fixed);
+    return flags;
+  };
+  const auto assert_in_flags =
+      sanitize_copy({"--assert-types", "--trace-turbo"});
+  const auto assert_fixed =
+      sanitize_copy({"--trace-turbo"}, {"--assert-types"});
+  const auto assert_fixed_neg =
+      sanitize_copy({"--trace-turbo"}, {"--assert-types", "--no-assert-types"});
+  const auto assert_fixed_hole =
+      sanitize_copy({"--trace-turbo", "--hole-fuzzing"}, {"--assert-types"});
+  const auto assert_fixed_corr =
+      sanitize_copy({"--trace-turbo"},
+                    {"--assert-types", "--correctness-fuzzer-suppressions"});
+  const auto ts_assert_fixed =
+      sanitize_copy({"--trace-turbo"}, {"--turboshaft-assert-types"});
+  const auto ts_assert_fixed_corr =
+      sanitize_copy({"--trace-turbo", "--correctness-fuzzer-suppressions"},
+                    {"--turboshaft-assert-types"});
+  const auto ts_assert_fixed_hole = sanitize_copy(
+      {"--trace-turbo", "--hole-fuzzing"}, {"--turboshaft-assert-types"});
+  const auto st_guarded = sanitize_copy({"--single-threaded", "--trace-turbo"});
+  const auto orphan_paths = sanitize_copy(
+      {"--trace-turbo-path=/dev/null", "--trace-turbo-cfg-file=/dev/null"});
+  const auto sandbox_dropped = sanitize_copy(
+      {"--trace-turbo", "--trace-maglev", "--turbolev"}, {"--sandbox-fuzzing"});
+  const auto dev_in_flags =
+      sanitize_copy({"--disallow-developer-only-features", "--trace-turbo"});
+  const auto no_dev_in_flags =
+      sanitize_copy({"--no-developer-only-features", "--trace-turbo"});
+  const auto poc_in_flags =
+      sanitize_copy({"--run-as-security-poc", "--trace-maglev"});
+  const auto sbx_in_flags =
+      sanitize_copy({"--sandbox-fuzzing", "--trace-turbo"});
+  const auto fixed_off = sanitize_copy({"--trace-turbo"}, {"--no-trace-turbo"});
+  const auto no_tf_dropped =
+      sanitize_copy({"--trace-turbo", "--trace-maglev"}, {"--no-turbofan"});
+  const auto no_maglev_tl =
+      sanitize_copy({"--trace-maglev", "--trace-maglev-graph-building",
+                     "--trace-turbolev-escape-analysis"},
+                    {"--no-maglev", "--turbolev"});
+  const auto no_maglev_no_tl =
+      sanitize_copy({"--trace-maglev-graph-building",
+                     "--trace-turbolev-escape-analysis", "--trace-turbo"},
+                    {"--no-maglev", "--no-turbolev"});
+  const auto no_tl_fixed = sanitize_copy(
+      {"--turbolev", "--no-maglev", "--trace-maglev-graph-building"},
+      {"--no-turbolev"});
+  const auto no_tf_with_tl = sanitize_copy(
+      {"--turbolev", "--no-maglev", "--trace-maglev-graph-building"},
+      {"--no-turbofan"});
+  const auto conc_dropped =
+      sanitize_copy({"--concurrent-recompilation", "--trace-turbo"});
+  std::vector<std::string> redirect_args = {"--trace-turbo"};
+  AppendCompilerTraceRedirects(&redirect_args);
+  auto filter_blocked = [](const std::string& blocked,
+                           std::vector<std::string> flags) {
+    D8FlagBlacklist bl;
+    bl.RecordSpawn({blocked}, false);
+    bl.Filter(&flags);
+    return flags;
+  };
+  const std::vector<std::string> bl_input = {
+      "--turbolev",
+      "--trace-turbo",
+      "--trace-maglev",
+      "--trace-turbo-graph",
+      "--no-concurrent-recompilation",
+      "--trace-turbo-path=/dev/null",
+      "--trace-turbo-cfg-file=/dev/null"};
+  const auto bl_path = filter_blocked("--trace-turbo-path=/dev/null", bl_input);
+  const auto bl_noconc =
+      filter_blocked("--no-concurrent-recompilation", bl_input);
+  const auto bl_cfg =
+      filter_blocked("--trace-turbo-cfg-file=/dev/null", bl_input);
+  const std::vector<std::string> min_src = {
+      "--fuzzing", "--trace-turbo", "--trace-turbo-path=/tmp/first",
+      "--trace-turbo-path=/tmp/last", "--turbolev"};
+  auto keep_repro = [](const std::string& flag) {
+    return KeepReproFlag(flag, false, false);
+  };
+  auto never_stop = [] { return false; };
+  bool saw_shadowed_probe = false;
+  bool all_traced_probes_ok = true;
+  auto last_flag_value = [](const std::vector<std::string>& list,
+                            std::string_view prefix) -> std::string_view {
+    for (auto it = list.rbegin(); it != list.rend(); ++it) {
+      if (it->starts_with(prefix)) {
+        return *it;
+      }
+    }
+    return "";
+  };
+  auto check_traced_probe = [&](const std::vector<std::string>& args) {
+    if (!has_flag(args, "--trace-turbo")) {
+      return;
+    }
+    if (last_flag_value(args, "--trace-turbo-path=") ==
+        "--trace-turbo-path=/tmp/first") {
+      saw_shadowed_probe = true;
+    }
+    if (last_flag_value(args, "--trace-turbo-path=") !=
+            "--trace-turbo-path=/tmp/last" ||
+        last_flag_value(args, "--trace-turbo-cfg-file=") !=
+            "--trace-turbo-cfg-file=/dev/null") {
+      all_traced_probes_ok = false;
+    }
+  };
+  auto min_keep_oracle = [&](const std::vector<std::string>& candidate) {
+    std::vector<std::string> args = candidate;
+    RestoreCompilerTraceRedirects(min_src, &args);
+    check_traced_probe(args);
+    return has_flag(args, "--trace-turbo");
+  };
+  std::vector<std::string> min_kept =
+      MinimizeFlags(min_src, keep_repro, min_keep_oracle, never_stop).flags;
+  RestoreCompilerTraceRedirects(min_src, &min_kept);
+  int early_calls = 0;
+  auto min_early_oracle = [&](const std::vector<std::string>& candidate) {
+    early_calls++;
+    std::vector<std::string> args = candidate;
+    RestoreCompilerTraceRedirects(min_src, &args);
+    check_traced_probe(args);
+    return has_flag(args, "--trace-turbo");
+  };
+  const std::vector<std::string> min_early_raw =
+      MinimizeFlags(min_src, keep_repro, min_early_oracle, [&early_calls] {
+        return early_calls >= 1;
+      }).flags;
+  std::vector<std::string> min_early = min_early_raw;
+  RestoreCompilerTraceRedirects(min_src, &min_early);
+  std::vector<std::string> min_alias = min_src;
+  RestoreCompilerTraceRedirects(min_alias, &min_alias);
+  std::vector<std::string> min_dropped =
+      MinimizeFlags(
+          min_src, keep_repro,
+          [](const std::vector<std::string>&) { return true; }, never_stop)
+          .flags;
+  RestoreCompilerTraceRedirects(min_src, &min_dropped);
+  std::vector<std::string> min_maglev = {"--trace-maglev"};
+  RestoreCompilerTraceRedirects({}, &min_maglev);
+  const bool trace_guard_ok =
+      has_flag(turbo_guarded, "--trace-turbo") &&
+      has_flag(turbo_guarded, "--no-concurrent-recompilation") &&
+      has_flag(turbo_guarded, "--trace-turbo-path=/dev/null") &&
+      has_flag(turbo_guarded, "--trace-turbo-cfg-file=/dev/null") &&
+      !has_flag(turbo_guarded, "--trace-turbo-path=/tmp/evil") &&
+      !has_flag(turbo_guarded, "--stress-concurrent-inlining") &&
+      has_flag(maglev_guarded, "--trace-maglev") &&
+      has_flag(maglev_guarded, "--no-concurrent-recompilation") &&
+      has_flag(maglev_guarded, "--trace-turbo-path=/dev/null") &&
+      !has_flag(maglev_guarded, "--trace-turbo-cfg-file=/dev/null") &&
+      has_flag(graph_guarded, "--trace-turbo-graph") &&
+      has_flag(graph_guarded, "--no-concurrent-recompilation") &&
+      !has_flag(graph_guarded, "--trace-turbo-path=/dev/null") &&
+      has_flag(assert_in_flags, "--no-concurrent-recompilation") &&
+      !has_flag(assert_fixed, "--no-concurrent-recompilation") &&
+      has_flag(assert_fixed_neg, "--no-concurrent-recompilation") &&
+      has_flag(assert_fixed_hole, "--no-concurrent-recompilation") &&
+      has_flag(assert_fixed_corr, "--no-concurrent-recompilation") &&
+      !has_flag(ts_assert_fixed, "--no-concurrent-recompilation") &&
+      has_flag(ts_assert_fixed_corr, "--no-concurrent-recompilation") &&
+      !has_flag(ts_assert_fixed_hole, "--no-concurrent-recompilation") &&
+      has_flag(st_guarded, "--no-concurrent-recompilation") &&
+      orphan_paths.empty() &&
+      sandbox_dropped == std::vector<std::string>{"--turbolev"} &&
+      dev_in_flags ==
+          std::vector<std::string>{"--disallow-developer-only-features"} &&
+      no_dev_in_flags ==
+          std::vector<std::string>{"--no-developer-only-features"} &&
+      poc_in_flags == std::vector<std::string>{"--run-as-security-poc"} &&
+      sbx_in_flags == std::vector<std::string>{"--sandbox-fuzzing"} &&
+      fixed_off.empty() && !has_flag(no_tf_dropped, "--trace-turbo") &&
+      has_flag(no_tf_dropped, "--trace-maglev") &&
+      !has_flag(no_maglev_tl, "--trace-maglev") &&
+      has_flag(no_maglev_tl, "--trace-maglev-graph-building") &&
+      has_flag(no_maglev_tl, "--trace-turbolev-escape-analysis") &&
+      !has_flag(no_maglev_tl, "--trace-turbo-path=/dev/null") &&
+      !has_flag(no_maglev_no_tl, "--trace-maglev-graph-building") &&
+      !has_flag(no_maglev_no_tl, "--trace-turbolev-escape-analysis") &&
+      has_flag(no_maglev_no_tl, "--trace-turbo") &&
+      !has_flag(no_tl_fixed, "--trace-maglev-graph-building") &&
+      !has_flag(no_tf_with_tl, "--trace-maglev-graph-building") &&
+      !has_flag(conc_dropped, "--trace-turbo") &&
+      has_flag(redirect_args, "--trace-turbo-path=/dev/null") &&
+      has_flag(redirect_args, "--trace-turbo-cfg-file=/dev/null") &&
+      bl_path == std::vector<std::string>{"--turbolev", "--trace-turbo-graph",
+                                          "--no-concurrent-recompilation"} &&
+      bl_noconc == std::vector<std::string>{"--turbolev"} &&
+      bl_cfg == std::vector<std::string>{"--turbolev", "--trace-maglev",
+                                         "--trace-turbo-graph",
+                                         "--no-concurrent-recompilation",
+                                         "--trace-turbo-path=/dev/null"} &&
+      !saw_shadowed_probe && all_traced_probes_ok &&
+      has_flag(min_early_raw, "--trace-turbo-path=/tmp/first") &&
+      !has_flag(min_early_raw, "--trace-turbo-path=/tmp/last") &&
+      !has_flag(min_early, "--trace-turbo-path=/tmp/first") &&
+      has_flag(min_early, "--trace-turbo-path=/tmp/last") &&
+      has_flag(min_early, "--trace-turbo-cfg-file=/dev/null") &&
+      last_flag_value(min_alias, "--trace-turbo-path=") ==
+          "--trace-turbo-path=/tmp/last" &&
+      has_flag(min_alias, "--trace-turbo-cfg-file=/dev/null") &&
+      min_kept ==
+          std::vector<std::string>{"--fuzzing", "--trace-turbo",
+                                   "--trace-turbo-path=/tmp/last",
+                                   "--trace-turbo-cfg-file=/dev/null"} &&
+      min_dropped == std::vector<std::string>{"--fuzzing"} &&
+      min_maglev == std::vector<std::string>{"--trace-maglev",
+                                             "--trace-turbo-path=/dev/null"};
+  checker->Check(
+      "test flags: compiler trace guards enforce concurrency and /dev/null",
+      trace_guard_ok, "");
+}
+
 void RunTestFlagChecks(Checker* checker) {
   auto contains = [](const std::vector<std::string>& list, const char* flag) {
     return std::find(list.begin(), list.end(), flag) != list.end();
@@ -6497,7 +7645,7 @@ void RunTestFlagChecks(Checker* checker) {
   std::string error;
   std::unique_ptr<fast::Tree> tree = ImportSource(
       "// Flags: --allow-natives-syntax --expose_gc --turbofan --harmony-foo\n"
-      "// Flags: --js-staging --stack-size=100 --trace-turbo foo.mjs\n"
+      "// Flags: --js-staging --stack-size=100 --trace-gc foo.mjs\n"
       "// Flags: --no-lazy_feedback_allocation --random-seed=4 --verify-heap\n"
       "// Flags: --experimental-wasm-foo --no-turbofan --print-bytecode\n"
       "var a = 1;\n",
@@ -6531,6 +7679,8 @@ void RunTestFlagChecks(Checker* checker) {
       IsAllowedTestFlag("--harmony");
   checker->Check("test flags: the denylist of exceptions.js and Redline",
                  denylist_ok, "");
+
+  RunCompilerTraceFlagChecks(checker);
 
   std::vector<std::string> contradictory = {"--jitless", "--maglev",
                                             "--no-jitless", "--stress-maglev"};
@@ -7811,6 +8961,7 @@ int RunSelftest(const Flags& flags) {
 
   // Offline checks first: they need no target.
   RunCrashSignatureChecks(&checker);
+  RunTargetOptionsEnvChecks(&checker);
   RunReprlBundleChecks(&checker);
   RunCoverageHeaderChecks(&checker);
   RunFuzzilliCoverageChecks(&checker);
@@ -7853,6 +9004,7 @@ int RunSelftest(const Flags& flags) {
   RunWasmJsDriveChecks(&checker);
   RunWasmModuleEditChecks(&checker);
   RunWasmInvalidChecks(&checker);
+  RunSyntaxInvalidChecks(&checker);
   RunWasmOpcodeCoverageChecks(&checker);
   RunCoverageChecks(&checker);
   std::string testdata = flags.GetString("testdata", DefaultTestdataDir());
@@ -8019,6 +9171,22 @@ int RunSelftest(const Flags& flags) {
         result.execution.stdout_output.find("hello") == std::string::npos &&
             result.execution.fuzzout.empty(),
         "stdout=\"" + result.execution.stdout_output + "\"");
+  }
+
+  // Target `console.profileEnd()` without a listener does not write `v8.prof`
+  // in the caller working directory.
+  if (FileExists("v8.prof")) {
+    checker.Info("target writes `v8.prof` outside the caller working directory",
+                 "skipped (`v8.prof` already exists)");
+  } else if (RunOrFail(&checker, runner.get(), "profiler cwd isolation",
+                       "console.profile(); console.profileEnd();", &result)) {
+    const bool leaked = FileExists("v8.prof");
+    if (leaked) {
+      std::remove("v8.prof");
+    }
+    checker.Check(
+        "target writes `v8.prof` outside the caller working directory",
+        result.execution.succeeded() && !leaked, Describe(result.execution));
   }
 
   // Oversized script fails at once without killing or respawning the target.

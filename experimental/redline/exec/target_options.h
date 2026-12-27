@@ -59,14 +59,23 @@ struct TargetOptions {
   static bool FromFlags(const Flags& flags, TargetOptions* out,
                         std::string* error);
 
-  // Builds the REPRL options for a child whose coverage bitmap is named
-  // `shm_name`. The environment is deliberately minimal: a small allowlist
-  // inherited from this process, SHM_ID, and extra_env.
+  // Builds `REPRL` options for a child whose coverage bitmap is `shm_name`.
+  // Uses `PlainEnvironment()` and sets `SHM_ID` to `shm_name`.
   ReprlChild::Options ToReprlOptions(const std::string& shm_name) const;
 
-  // The environment of a plain (non-REPRL) d8 run: the same allowlist as
-  // ToReprlOptions plus extra_env, without SHM_ID.
+  // Returns the environment for a plain `d8` run without `SHM_ID`. Starts
+  // from `InheritedEnvironment()` and applies `extra_env` overrides. For
+  // targets that link `UBSan`, prepends `UBSan`-local defaults to
+  // `UBSAN_OPTIONS`, and adds `abort_on_error=1` only when no other sanitizer
+  // runtime exists and no sibling `*_OPTIONS` sets `abort_on_error`.
   std::vector<std::pair<std::string, std::string>> PlainEnvironment() const;
+
+  // Merges `extra` into `base` without duplicate keys. Sanitizer `*_OPTIONS`
+  // entries concatenate with `:` so later options override earlier ones while
+  // keeping inherited settings. Other keys replace the earlier value.
+  static std::vector<std::pair<std::string, std::string>> MergeEnvironment(
+      std::vector<std::pair<std::string, std::string>> base,
+      const std::vector<std::pair<std::string, std::string>>& extra);
 
   // The variables a target inherits from this process (allowlist).
   static std::vector<std::pair<std::string, std::string>>

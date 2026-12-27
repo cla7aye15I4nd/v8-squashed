@@ -237,6 +237,7 @@ The calls then use the receiver (`o.m()`, `get.call(o)`, `new C()`). Thus `this`
 A **mutator** changes a program. Mutators insert generated code (`CodeGen`, `JitStress`, `JitCompound`, `WasmInsert`, `WasmJsDrive`) or change code in place (`Input`, `Operation`, `Expression`, `PropertyAccessor`, `Call`, `CallSiteStress`).
 Other mutators copy code from a partner (`Splice`, `Combine`), change the structure (`Wrap`, `Duplicate`, `Reorder`), or ask the target (`Explore`, `Probing`, `Fixup`).
 `WasmInvalid` has weight 0 by default and writes a typed invalid `WasmBytesLiteral` inside a guarded try block (`wasm/invalid_edit.h`).
+`SyntaxInvalid` has weight 0 by default and inserts or edits mutated JavaScript source strings inside guarded dynamic parse calls (`mutators/syntax_invalid.h`).
 `WasmInsert` has weight 0 by default and inserts typed instruction sequences into reachable points of one `WasmBytesLiteral` function body.
 It inserts void sequences, transforms the stack top, replaces leaf values or wraps a contiguous instruction span in a control block.
 Each candidate edit goes through `CheckFunctionBody` before `WasmInsert` accepts it.
@@ -363,7 +364,7 @@ For each execution, Redline writes the script, sends a command and waits for a s
   In normal mode, a draw can start from the `// Flags:` set of an imported test (`flags.imported_chance`).
   It can also start from a random flag set that found more new edges than the mean (`flags.affinity_chance`).
   The importer removes the `// Flags:` flags that `tools/clusterfuzz/js_fuzzer/exceptions.js` rejects (`IsAllowedTestFlag`).
-  It also removes the flags that write logs or traces, or suppress failed checks.
+  It also removes flags that write logs, set trace paths, or suppress failed checks. It allows an explicit list of unconditional, portable boolean compiler trace flags (excluding string flags, default-true `--trace-turbo-types`, debug-only flags, and slow-tracing flags). `SanitizeD8Flags` guards them with `--no-concurrent-recompilation` and `/dev/null` output paths.
   `Program::flags` keeps resource-limit flags for that seed, and `FilterImportedFlags` removes those limit flags before `RecordImportedFlags` adds a set to the shared pool.
   A mutant gets the flags of its parents (`Program::flags`, at most 6). A worker prefers a seed that shares a flag with its process (`flags.seed_affinity_tries`).
   Redline saves `Program::flags` in the `// redline-flags:` comment of a corpus file (5.7). A program that Redline reads again from `DIR/corpus` gets these flags back.
@@ -727,11 +728,12 @@ Each built-in preset sets `prelude.on_demand` to 1, `explore.timeout_factor` to 
 | Preset | d8 flags added | Higher weights |
 |---|---|---|
 | `default` | none | none |
-| `maglev` | `--maglev --no-turbofan --jit-fuzzing --optimize-on-next-call-optimizes-to-maglev`, and random Maglev flags | `JitCompound`, and JIT, deoptimization, OSR, elements-kind and shape generators |
-| `turbolev` | `--turbolev --turbolev-future --jit-fuzzing`, and random Turbolev flags | `JitCompound`, and the same generators as `maglev` |
-| `fuzzilli` | random flags from the `fuzzilli` profile (including tier flags) | the same generators as `turbolev` |
-| `runtime` | `--no-turbofan --no-maglev --no-sparkplug`, and random flags from the `runtime` profile | property, prototype, proxy, freeze and shape generators. The JIT generators are off. |
-| `parser` | none | class, destructuring, arrow, template, label, `using`, `eval` and `with` generators, and `Splice` and `Combine` |
+| `maglev` | `--maglev --no-turbofan --jit-fuzzing --optimize-on-next-call-optimizes-to-maglev`, and random Maglev flags | `JitCompound`, `ValueRoundTrip` and `EqualConstruction`, and JIT, deoptimization, OSR, elements-kind, shape, inlining, shared-callee and loop-value generators |
+| `turbofan` | `--no-turbolev --jit-fuzzing`, and random flags from the `turbolev` profile without Turbolev-only flags | `JitCompound`, `TurboshaftConstant`, and the `turbolev` generators |
+| `turbolev` | `--turbolev --turbolev-future --jit-fuzzing`, and random Turbolev flags | the same mutators and generators as `maglev`, plus `TurboshaftConstant`, `TurboshaftConstantDecl`, `SharedPropertyFeedback`, `LoopDeoptValues`, and `ReturnOverride` |
+| `fuzzilli` | random flags from the `fuzzilli` profile (including tier flags) | JIT, deoptimization, OSR, elements-kind and shape generators |
+| `runtime` | `--no-turbofan --no-maglev --no-sparkplug`, and random flags from the `runtime` profile | property, `PropertyDelete`, enumeration, iteration, elements-kind, constructor, prototype, proxy, freeze, shape, and GC generators. Core JIT generators are off. |
+| `parser` | none | class, destructuring, arrow, template, label, `using`, `eval` and `with` generators, and `Splice`, `Combine` and `SyntaxInvalid` |
 | `builtins` | random flags from the `runtime` profile | discovered-API, builtin-call, method-call, string, typed-array, collection and worker generators |
 | `wasm` | random flags from the `fuzzilli-wasm` profile | `WasmModule`, `V8WasmModule`, JIT, OSR, and typed-array generators, plus `WasmInsert`, `WasmJsDrive`, `WasmModuleEdit`, and `WasmInvalid` |
 | `modules` | `--bundle --js-defer-import-eval --js-import-bytes --future`, and random flags from the `fuzzilli` profile | `ModuleGraph`, `DynamicImport`, async, promise, JIT, object, class and closure generators |
@@ -743,7 +745,7 @@ When V8 builds with `V8_WASM_RANDOM_FUZZERS`, the `V8WasmModule` generator calls
 Without `V8_WASM_RANDOM_FUZZERS`, `V8WasmModule` stays registered as inapplicable so `presets/wasm.json` still loads.
 Its default weight is 0 outside the `wasm` preset, and it wraps the bytes in one `WasmBytesLiteral` node.
 `InitializeV8` passes `--wasm-allow-mixed-eh-for-testing` and `--wasm-staging` to the in-process V8 so decoding and generation match `d8`.
-The `maglev` and `turbolev` presets set `stages.mutate.focus_chain` to 0.3.
+The `maglev`, `turbofan`, and `turbolev` presets set `stages.mutate.focus_chain` to 0.3.
 A preset must not raise the weight of a generator that resembles one known bug (section 10 tells why).
 
 ## 9. FAST
@@ -914,7 +916,7 @@ Every Wasm edit from these secondary parsers still passes V8 checking (`CheckFun
 - **`WasmModule` and `V8WasmModule`.** Instantiate modules into fresh local bindings per program without installing persistent global hooks, listeners, or host debuggers.
 - **`WasmInsert`.** Edits only static module wire bytes while keeping `(0 & 0)` wait timeouts, loop bounds, protected globals, and immutable tables intact.
 - **`WasmModuleEdit` and `WasmInvalid`.** `WasmModuleEdit` caps byte growth (`max_module_bytes`). `WasmInvalid` places fault probes inside guarded `try` blocks with `WebAssembly.validate` and guarded `.then` rejection handlers, skipping oversized programs.
-- **`WasmJsDrive`.** Name helpers store fallback bags in null-prototype objects (`MakeNullProtoObject`) and escape UTF-8 names (`OwnPropAccess`, `PropAccess`, `SafeProp`). `GuardedTry`, `IfFunctionGuard`, and async `.catch(() => {})` isolate exceptions. `tier_debug_chance` and `code_logging_chance` default to `0`. `debugger_profiler_weight` stays `0` by default and in `presets/wasm.json` because `d8` writes `v8.prof` if a mutation breaks `setOnProfileEndListener`. `%RuntimeEvaluateREPL` catches async errors. Workers under `worker_threads_weight` (default `0`) coordinate via bounded `Atomics.wait`, `finally { postMessage(...) }`, and `terminate`/`terminateAndWait`, and `WasmJsDrive` avoids mutating inside `Worker(...)` ASTs. Drivers ignore persistent `d8.test.FastCAPI` counters.
+- **`WasmJsDrive`.** Name helpers store fallback bags in null-prototype objects (`MakeNullProtoObject`) and escape UTF-8 names (`OwnPropAccess`, `PropAccess`, `SafeProp`). `GuardedTry`, `IfFunctionGuard`, and async `.catch(() => {})` isolate exceptions. `tier_debug_chance` and `code_logging_chance` default to `0`. `debugger_profiler_weight` defaults to `0`, and `presets/wasm.json` sets it to `0.5`. Each `d8` target runs in an isolated temporary directory, and Redline removes files in that directory when the child exits. `%RuntimeEvaluateREPL` catches async errors. Workers under `worker_threads_weight` (default `0`) coordinate via bounded `Atomics.wait`, `finally { postMessage(...) }`, and `terminate`/`terminateAndWait`, and `WasmJsDrive` avoids mutating inside `Worker(...)` ASTs. Drivers ignore persistent `d8.test.FastCAPI` counters.
 
 ### 14.6 Edit selection, synthesis families, and tunable naming
 
@@ -937,7 +939,7 @@ Every Wasm edit from these secondary parsers still passes V8 checking (`CheckFun
 
 ### 14.7 Defaults turned off and why
 
-The table lists built-in defaults that stay off in JS and default runs. `presets/wasm.json` enables `V8WasmModule`, `WasmInsert`, `WasmJsDrive`, `WasmModuleEdit`, `WasmInvalid`, and the measured Wasm tunables (keeping `tier_debug_chance`, `code_logging_chance`, `debugger_profiler_weight`, and `unmasked_mem_chance` at `0`).
+The table lists built-in defaults that stay off in JS and default runs. `presets/wasm.json` enables `V8WasmModule`, `WasmInsert`, `WasmJsDrive`, `WasmModuleEdit`, `WasmInvalid`, and the measured Wasm tunables (keeping `tier_debug_chance`, `code_logging_chance`, and `unmasked_mem_chance` at `0`).
 
 | Area | Weight-0 or disabled default | Why it stays off by default |
 |---|---|---|
@@ -945,7 +947,7 @@ The table lists built-in defaults that stay off in JS and default runs. `presets
 | Trivial OOB traps | `wasm.synth.unmasked_mem_chance = 0.0` | Masks memory addresses into bounds so execution reaches deeper ops instead of trapping on most loads and stores. |
 | Pure builtin calls | `wasm.synth.{builtin_call,void_builtin_call}_weight = 0` | Avoids zero-candidate draws in modules without imported `wasm:js-string`, `text-encoder`, or `text-decoder` signatures. |
 | Specialized module edits | `mutators.WasmModuleEdit.{custom_section,stringref,subtype_gap}_weight = 0` | Prevents custom metadata, `kSectionStringRef`, or deep subtype gaps from skewing baseline module edits. |
-| Persistent or noisy `WasmJsDrive` modes | `tier_debug_chance`, `code_logging_chance`, `debugger_profiler_weight`, `worker_threads_weight`, `memory_lifecycle_weight`, `exceptions_stacks_weight`, `js_inline_weight`, and optional `*_chance` probes (`0`) | Avoids persistent isolate state across REPRL executions, `v8.prof` leaks, and worker or profiler noise. `presets/wasm.json` enables the safe subset while keeping `tier_debug_chance`, `code_logging_chance`, and `debugger_profiler_weight` at `0`. |
+| Persistent or noisy `WasmJsDrive` modes | `tier_debug_chance`, `code_logging_chance`, `debugger_profiler_weight`, `worker_threads_weight`, `memory_lifecycle_weight`, `exceptions_stacks_weight`, `js_inline_weight`, and optional `*_chance` probes (`0`) | Avoids persistent isolate state across REPRL executions and worker or profiler noise in default runs. `presets/wasm.json` enables the safe subset and keeps `tier_debug_chance` and `code_logging_chance` at `0`. |
 | Cross-boundary Wasm linking | `mutators.WasmJsDrive.cross_link_weight` and `generators.WasmModule.seed_imports_from_exports_chance` (`0`) | Keeps baseline JS and default Wasm runs isolated. `presets/wasm.json` enables both. |
 
 ## 15. Differential fuzzing (`redline selfdiff`)

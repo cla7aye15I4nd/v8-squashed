@@ -493,6 +493,7 @@ Environment::Environment() {
       {"BaselineOsr", 0, T::kUnknown},
       {"SetForceSlowPath", 1, T::kBoolean},
       {"DisableEagerInlining", 1, T::kFunction},
+      {"FinalizeOptimization", 0, T::kUnknown},
       {"ShareObject", 1, T::kUnknown},
       {"GetUndetectable", 0, T::kUnknown},
       {"ArrayBufferSetDetachKey", 2, T::kArrayBuffer},
@@ -506,10 +507,8 @@ Environment::Environment() {
       {"HasDictionaryElements", 1, T::kArray},
       {"NormalizeElements", 1, T::kArray},
       {"ToFastProperties", 1, T::kObject},
-      {"InternalizeString", 1, T::kString},
       {"ConstructConsString", 2, T::kString},
       {"ConstructSlicedString", 2, T::kString},
-      {"FlattenString", 1, T::kString},
       {"IsBeingInterpreted", 0, T::kUnknown},
       {"SetAllocationTimeout", 2, T::kNumber},
       // Special values and GC natives of Fuzzilli's V8 profile. The
@@ -527,6 +526,7 @@ Environment::Environment() {
       {"MajorGCForCompilerTesting", 0, T::kUnknown},
       {"SetDispatchTableGCInterval", 1, T::kNumber},
       {"VerifyType", 1, T::kUnknown},
+      {"HeapObjectVerify", 1, T::kUnknown},
   };
 
   property_names_ = {"a",

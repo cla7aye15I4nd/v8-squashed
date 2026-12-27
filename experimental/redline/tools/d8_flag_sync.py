@@ -30,7 +30,8 @@ Known limits of static `flag-definitions.h` parsing:
     in `DEFINE_GENERIC_IMPLICATION` are not parsed.
 
 With `--check-d8=D8`, runs `D8 --help` once and reports each flag name of
-`kFuzzilliFlagTable` and of `RandomD8Flags` that the `d8` binary does not have.
+`kFuzzilliFlagTable`, `RandomD8Flags`, and `kAllowedCompilerTraceFlags` that
+the `d8` binary does not have.
 
 Exits with status 0 by default, or 1 when `--strict` is set and a difference
 exists (or when `--check-draws` finds a frequency difference above tolerance,
@@ -45,6 +46,11 @@ import os
 import re
 import subprocess
 import sys
+
+_TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _TOOLS_DIR not in sys.path:
+  sys.path.insert(0, _TOOLS_DIR)
+from d8_flag_effect import D8_SHELL_ONLY_FLAGS  # pylint: disable=wrong-import-position
 
 V8_ROOT = os.path.abspath(
     os.path.join(os.path.dirname(__file__), '..', '..', '..'))
@@ -453,7 +459,7 @@ def parse_fuzzilli_profile_table(text, include_wasm=False):
 
 
 def read_table_flag_names(text):
-  """Returns the flag names of `kFuzzilliFlagTable` and `RandomD8Flags`."""
+  """Returns flag names of `d8_flags.cc` flag tables and `RandomD8Flags`."""
   names = set()
   for match in TABLE_ENTRY.finditer(text):
     if match.group(4):
@@ -461,6 +467,12 @@ def read_table_flag_names(text):
   func = re.search(r'\nstd::vector<std::string> RandomD8Flags\(', text)
   if func:
     body_start = text.index('{', func.end())
+    body = text[body_start:_find_matching(text, body_start, '{', '}')]
+    for flag in re.findall(r'"(--[a-z0-9_-]+)', body):
+      names.add(normalize_flag(flag))
+  allow = re.search(r'kAllowedCompilerTraceFlags\[\]\s*=\s*\{', text)
+  if allow:
+    body_start = allow.end() - 1
     body = text[body_start:_find_matching(text, body_start, '{', '}')]
     for flag in re.findall(r'"(--[a-z0-9_-]+)', body):
       names.add(normalize_flag(flag))
@@ -473,10 +485,14 @@ def parse_d8_help_names(help_text):
 
 
 def unknown_d8_flags(names, help_names):
-  """Returns the sorted names of `names` that `help_names` does not have."""
+  """Returns sorted `names` absent from `help_names` and shell-only flags.
+
+  Flags listed in `D8_SHELL_ONLY_FLAGS` count as known.
+  """
+  shell_only = {'--' + name for name in D8_SHELL_ONLY_FLAGS}
   unknown = []
   for name in sorted(names):
-    if name in help_names:
+    if name in help_names or name in shell_only:
       continue
     if name.startswith('--no-') and '--' + name[5:] in help_names:
       continue

@@ -136,18 +136,6 @@ std::string Truncate(const std::string& text, size_t limit) {
   return text.substr(0, limit) + "\n... (truncated)\n";
 }
 
-// `path` as an absolute path without symbolic links, or `path` if it does
-// not exist.
-std::string AbsolutePath(const std::string& path) {
-  char* resolved = realpath(path.c_str(), nullptr);
-  if (resolved == nullptr) {
-    return path;
-  }
-  std::string result(resolved);
-  free(resolved);
-  return result;
-}
-
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -2611,9 +2599,14 @@ class Worker {
       return;
     }
     info->bundle_path = path;
+    ScopedTempDirectory scratch;
+    if (!scratch.Create("redline-bundle", &error)) {
+      info->bundle_note = error;
+      return;
+    }
     std::vector<std::string> args = target.args;
     args.push_back("--bundle-reprl");
-    args.push_back(path);
+    args.push_back(AbsolutePath(path));
     const auto env = target.PlainEnvironment();
     const uint64_t timeout_us =
         config().target.timeout_us * scripts.size() + kPlainStartupUs;
@@ -2626,7 +2619,9 @@ class Worker {
         break;
       }
       const ProcessResult run =
-          RunProcess(target.executable, args, env, timeout_us);
+          RunProcess(target.executable, args, env, timeout_us,
+                     kDefaultMaxStderr, scratch.path());
+      scratch.Clear();
       if (!run.started) {
         info->bundle_note = "cannot start d8: " + run.error;
         break;
@@ -2910,11 +2905,17 @@ class Worker {
       return;
     }
     const Stopwatch clock;
+    const std::string abs_path = AbsolutePath(path);
     PlainCrashRunner runner(CurrentTarget(), info->signature, test.timeout_us);
     runner.set_stop([this] { return stopping(); });
-    auto crashes = [&](const std::vector<std::string>& flags) {
+    auto with_redirects = [&](const std::vector<std::string>& flags) {
       std::vector<std::string> args = flags;
-      args.push_back(path);
+      RestoreCompilerTraceRedirects(test.flags, &args);
+      return args;
+    };
+    auto crashes = [&](const std::vector<std::string>& flags) {
+      std::vector<std::string> args = with_redirects(flags);
+      args.push_back(abs_path);
       return runner.Crashes(args, test.runs, test.needed);
     };
     // The check with all flags of the test counts as the first test.
@@ -2950,7 +2951,7 @@ class Worker {
                        config().crash_flag_processes ||
                    clock.ElapsedUs() > budget_us;
           });
-      info->repro_flags = result.flags;
+      info->repro_flags = with_redirects(result.flags);
       info->repro_flag_tests = result.tests + 1;
       const char* end = !result.budget_exhausted  ? ""
                         : stopping()              ? ", the session stopped"
@@ -2958,7 +2959,7 @@ class Worker {
                                                   : ", budget used up";
       info->repro_flags_note =
           StringPrintf("%zu -> %zu flags in %d tests, %d processes, %.0f s%s",
-                       test.flags.size(), result.flags.size(),
+                       test.flags.size(), info->repro_flags.size(),
                        info->repro_flag_tests, runner.processes(),
                        static_cast<double>(clock.ElapsedUs()) / 1e6, end);
     }
@@ -3036,7 +3037,7 @@ class Worker {
         return false;
       }
       std::vector<std::string> args = test.flags;
-      args.push_back(path);
+      args.push_back(AbsolutePath(path));
       return runner.Crashes(args, test.runs, test.needed);
     };
     // The tests of the minimizer stop at the time limit.
@@ -3176,7 +3177,8 @@ class Worker {
         return result;
       }
       std::vector<std::string> args = flags;
-      args.push_back(path);
+      AppendCompilerTraceRedirects(&args);
+      args.push_back(AbsolutePath(path));
       result.hits = runner.Count(args, planned);
       result.runs = runner.last_runs();
       if (stopping()) {
@@ -3293,7 +3295,7 @@ class Worker {
       tests++;
       std::vector<std::string> args = target.args;
       args.push_back("--bundle-reprl");
-      args.push_back(path);
+      args.push_back(AbsolutePath(path));
       return runner.Crashes(args, runs, 1);
     };
     // True if the bundle passes the test in one of verify_attempts tries.
@@ -3364,7 +3366,7 @@ class Worker {
         // bundle_runs runs, and the minimized bundle must crash as often.
         std::vector<std::string> args = target.args;
         args.push_back("--bundle-reprl");
-        args.push_back(path);
+        args.push_back(AbsolutePath(path));
         info->bundle_min_hits = runner.Count(args, info->bundle_runs);
         info->bundle_min_runs = runner.last_runs();
         if (info->bundle_min_runs < info->bundle_runs) {

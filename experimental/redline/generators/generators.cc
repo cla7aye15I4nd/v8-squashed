@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include <algorithm>
+#include <optional>
 #include <string>
 
 #include "experimental/redline/base/log.h"
@@ -16,10 +17,12 @@
 #include "experimental/redline/generators/generator.h"
 #include "experimental/redline/generators/members.h"
 #include "experimental/redline/generators/module_generators.h"
+#include "experimental/redline/generators/sandbox_generators.h"
 #include "experimental/redline/generators/shapes_generators.h"
 #include "experimental/redline/generators/typing_generators.h"
 #include "experimental/redline/generators/v8_wasm_generator.h"
 #include "experimental/redline/generators/values_generators.h"
+#include "experimental/redline/generators/wasm_gc_type_flow.h"
 #include "experimental/redline/generators/wasm_module.h"
 #include "experimental/redline/wasm/v8_random_module.h"
 
@@ -2836,6 +2839,10 @@ REDLINE_TUNABLE(kJitOptimizeTurbofanChance,
                 "generators.JitOptimize.turbofan_chance", 0.6, 0, 1,
                 "probability of %OptimizeFunctionOnNextCall rather than "
                 "%OptimizeMaglevOnNextCall");
+REDLINE_TUNABLE(kJitOptimizeConcurrentChance,
+                "generators.JitOptimize.concurrent_chance", 0.0, 0, 1,
+                "probability of concurrent optimization followed by "
+                "%FinalizeOptimization");
 REDLINE_TUNABLE(kJitOptimizeExtraCallChance,
                 "generators.JitOptimize.extra_call_chance", 0.3, 0, 1,
                 "probability of a second call of the optimized function");
@@ -3041,9 +3048,21 @@ GEN(JitOptimize) {
   const char* tier = r.Chance(kJitOptimizeTurbofanChance())
                          ? "OptimizeFunctionOnNextCall"
                          : "OptimizeMaglevOnNextCall";
-  Push(out, cg.Stmt(mk::Native(t, tier, {mk::Id(t, target_name)})));
+  // Skip the draw when the default is 0 so existing seeds stay unchanged.
+  const bool concurrent = kJitOptimizeConcurrentChance() > 0.0 &&
+                          r.Chance(kJitOptimizeConcurrentChance());
+  std::vector<Expression*> opt_args = {mk::Id(t, target_name)};
+  if (concurrent) {
+    opt_args.push_back(mk::Str(t, "concurrent"));
+  }
+  Push(out, cg.Stmt(mk::Native(t, tier, std::move(opt_args))));
 
   Push(out, call_target(false, 0));
+  if (concurrent) {
+    Push(out, cg.Stmt(mk::Native(t, "FinalizeOptimization", {})));
+    // Call the target again so the installed optimized code runs.
+    Push(out, call_target(false, 1));
+  }
   if (r.Chance(kJitOptimizeExtraCallChance())) {
     Push(out, call_target(false, 1));
   }
@@ -3840,6 +3859,9 @@ REDLINE_TUNABLE(kDefinePropertyStringKeyChance,
                 "generators.DefineProperty.string_key_chance", 0.7, 0, 1,
                 "probability that the defined key is a property name string "
                 "rather than a computed key");
+REDLINE_TUNABLE(kDefinePropertyElementKeyChance,
+                "generators.DefineProperty.element_key_chance", 0, 0, 1,
+                "probability that the defined key is an element index");
 
 GEN(DefineProperty) {
   Random& r = ctx.rng();
@@ -3874,9 +3896,17 @@ GEN(DefineProperty) {
   if (r.Coin()) {
     descriptor.push_back(mk::Prop(t, "enumerable", cg.Boolean()));
   }
-  Expression* key = r.Chance(kDefinePropertyStringKeyChance())
-                        ? mk::Str(t, cg.PropertyName())
-                        : cg.Key();
+  Expression* key = nullptr;
+  // Guard on `> 0` so the default `0` consumes no RNG draw.
+  if (kDefinePropertyElementKeyChance() > 0.0 &&
+      r.Chance(kDefinePropertyElementKeyChance())) {
+    // Emit an index key, similar to Fuzzilli `ElementConfigurationGenerator`.
+    key = cg.ArgumentFor(arg::Index());
+  } else {
+    key = r.Chance(kDefinePropertyStringKeyChance())
+              ? mk::Str(t, cg.PropertyName())
+              : cg.Key();
+  }
   Statement* stmt = cg.Stmt(
       mk::CallMethod(t, mk::Id(t, "Object"), "defineProperty",
                      {object, key, mk::Object(t, std::move(descriptor))}));
@@ -5259,16 +5289,36 @@ REDLINE_TUNABLE(kGeneratorIterateTurbofanChance,
                 "generators.GeneratorIterate.turbofan_chance", 0.5, 0, 1,
                 "probability of %OptimizeFunctionOnNextCall rather than "
                 "%OptimizeMaglevOnNextCall");
+REDLINE_TUNABLE(kGeneratorIterateAsyncChance,
+                "generators.GeneratorIterate.async_chance", 0.0, 0, 1,
+                "probability that the generator function is async");
+REDLINE_TUNABLE(kGeneratorIterateAwaitChance,
+                "generators.GeneratorIterate.await_chance", 0.5, 0, 1,
+                "probability of an extra await inside an async generator");
+REDLINE_TUNABLE(kGeneratorIterateDelegateChance,
+                "generators.GeneratorIterate.delegate_chance", 0.25, 0, 1,
+                "probability of a yield* sync iterable inside an async "
+                "generator");
 
 GEN(GeneratorIterate) {
   Random& r = ctx.rng();
   Tree* t = T(ctx);
-  // A generator function with parameters and yields, then runs of it.
+  // A sync or async generator function with parameters and yields.
+  // Skip the draw when `async_chance` is 0 so default streams stay unchanged.
+  const double async_chance = kGeneratorIterateAsyncChance();
+  const bool is_async = async_chance > 0 && r.Chance(async_chance);
   std::string_view name = ctx.builder.FreshName("gen");
-  GenContext nested = ctx.Nested(true, false, false, true);
+  GenContext nested = ctx.Nested(true, false, is_async, true);
   int np = static_cast<int>(r.Range(kGeneratorIterateMinParams.AsInt(),
                                     kGeneratorIterateMaxParams.AsInt()));
   std::vector<Expression*> params = cg.Parameters(nested, np);
+  // Snapshot the parameter scope so an inserted `await` avoids later TDZ names.
+  // Mark `body_used` because `inner.Body` adds bindings to this block later.
+  std::optional<GenContext> param_ctx;
+  if (is_async) {
+    param_ctx.emplace(nested);
+    param_ctx->body_used = true;
+  }
   CodeGen inner(nested);
   Statements body =
       inner.Body(nested, r.SmallCount(kGeneratorIterateMaxStatements.AsInt()));
@@ -5280,14 +5330,79 @@ GEN(GeneratorIterate) {
         body.begin() + static_cast<std::ptrdiff_t>(r.Index(body.size() + 1)),
         y.begin(), y.end());
   }
+  if (is_async && r.Chance(kGeneratorIterateAwaitChance())) {
+    CodeGen pcg(*param_ctx);
+    Statements awaited;
+    GenAwait(*param_ctx, pcg, &awaited);
+    body.insert(
+        body.begin() + static_cast<std::ptrdiff_t>(r.Index(body.size() + 1)),
+        awaited.begin(), awaited.end());
+  }
+  const double delegate_chance = kGeneratorIterateDelegateChance();
+  if (is_async && delegate_chance > 0 && r.Chance(delegate_chance)) {
+    Expression* sync_iterable = nullptr;
+    if (r.Coin()) {
+      sync_iterable =
+          mk::Array(t, {mk::Num(t, 1), mk::Num(t, 2), mk::Num(t, 3)});
+    } else {
+      // Custom sync iterable with next, return, and optional throw methods so
+      // `it.throw()` and `it.return()` exercise async-from-sync delegation.
+      std::string_view cnt = ctx.builder.FreshName("n");
+      std::string_view err_p = ctx.builder.FreshName("e");
+      Statements next_body = {
+          mk::Return(
+              t, mk::Cond(
+                     t,
+                     mk::Binary(t, BinaryOp::kGreaterThan,
+                                mk::Update(t, UpdateOp::kDecrement, false,
+                                           mk::Id(t, cnt)),
+                                mk::Num(t, 0)),
+                     mk::Object(t, {mk::Prop(t, "value", mk::Id(t, cnt)),
+                                    mk::Prop(t, "done", mk::Bool(t, false))}),
+                     mk::Object(t, {mk::Prop(t, "done", mk::Bool(t, true))}))),
+      };
+      std::vector<Node*> iter_methods = {
+          mk::Method(t, "next", mk::Function(t, "", {}, std::move(next_body))),
+          mk::Method(
+              t, "return",
+              mk::Function(
+                  t, "", {},
+                  {mk::Return(
+                      t, mk::Object(
+                             t, {mk::Prop(t, "done", mk::Bool(t, true))}))})),
+      };
+      if (r.Coin()) {
+        iter_methods.push_back(mk::Method(
+            t, "throw",
+            mk::Function(
+                t, "", {err_p},
+                {mk::Return(
+                    t, mk::Object(
+                           t, {mk::Prop(t, "value", mk::Id(t, err_p)),
+                               mk::Prop(t, "done", mk::Bool(t, false))}))})));
+      }
+      FunctionExpression* sym_iter =
+          mk::Function(t, "", {},
+                       {mk::Let(t, cnt, mk::Num(t, 2)),
+                        mk::Return(t, mk::Object(t, std::move(iter_methods)))});
+      Property* prop = mk::Prop(
+          t, mk::Member(t, mk::Id(t, "Symbol"), "iterator"), sym_iter, true);
+      prop->method = true;
+      sync_iterable = mk::Object(t, {prop});
+    }
+    Statement* del_stmt =
+        inner.Stmt(mk::Yield(t, sync_iterable, /*delegate=*/true));
+    body.insert(body.begin(), del_stmt);
+  }
   FunctionDeclaration* fn =
-      mk::FunctionDecl(t, name, {}, std::move(body), false, true);
+      mk::FunctionDecl(t, name, {}, std::move(body), is_async, true);
   fn->params = std::move(params);
   Push(out, fn);
   ctx.Declare(name, JsType::kFunction);
-  // One run of the generator at `at`: a for-of loop over g(...), or manual
-  // steps of it = g(...).
-  const bool loop = r.Coin();
+  // One run of the generator at `at`: a loop or manual steps on `it = g(...)`.
+  const bool can_loop =
+      !is_async || (ctx.syntax.in_async && !ctx.syntax.in_static_block);
+  const bool loop = can_loop && r.Coin();
   auto run = [&](GenContext& at, Statements* into) {
     CodeGen acg(at);
     Expression* call = acg.CallWithArguments(mk::Id(t, name), np + 1);
@@ -5300,9 +5415,17 @@ GEN(GeneratorIterate) {
           loop_ctx,
           1 + r.SmallCount(kGeneratorIterateLoopMaxStatements.AsInt() - 1));
       into->push_back(mk::ForOf(t, VariableKind::kConst, e, call,
-                                mk::Block(t, std::move(lbody))));
+                                mk::Block(t, std::move(lbody)),
+                                /*is_await=*/is_async));
       return;
     }
+    // Attach an empty rejection handler to async generator step promises.
+    auto settle = [&](Expression* step_expr) -> Expression* {
+      if (!is_async) {
+        return step_expr;
+      }
+      return mk::CallMethod(t, step_expr, "catch", {mk::Arrow(t, {}, {})});
+    };
     into->push_back(acg.Declare(call, JsType::kObject, "it"));
     std::string_view it_name = LastDeclared(at);
     int steps = 1 + r.SmallCount(kGeneratorIterateMaxSteps.AsInt() - 1);
@@ -5310,11 +5433,10 @@ GEN(GeneratorIterate) {
       if (r.Chance(kGeneratorIterateThrowChance())) {
         // The generator gets the exception at its yield, and it can catch
         // it there. Otherwise the try statement here catches it.
-        into->push_back(mk::Try(
-            t,
-            {acg.Stmt(mk::CallMethod(t, mk::Id(t, it_name), "throw",
-                                     {acg.Value(JsType::kUnknown, 1)}))},
-            ctx.builder.FreshName("e"), {}));
+        Expression* thrown = settle(mk::CallMethod(
+            t, mk::Id(t, it_name), "throw", {acg.Value(JsType::kUnknown, 1)}));
+        into->push_back(
+            mk::Try(t, {acg.Stmt(thrown)}, ctx.builder.FreshName("e"), {}));
         continue;
       }
       std::vector<Expression*> args;
@@ -5324,8 +5446,8 @@ GEN(GeneratorIterate) {
       const char* step =
           r.Chance(kGeneratorIterateNextChance()) ? "next" : "return";
       into->push_back(acg.Declare(
-          mk::CallMethod(t, mk::Id(t, it_name), step, std::move(args)),
-          JsType::kObject));
+          settle(mk::CallMethod(t, mk::Id(t, it_name), step, std::move(args))),
+          is_async ? JsType::kPromise : JsType::kObject));
     }
   };
   if (!r.Chance(kGeneratorIterateOptimizeChance())) {
@@ -5398,39 +5520,64 @@ GEN(PromiseThen) {
   return true;
 }
 
+REDLINE_TUNABLE(kStringOpsMaxRepeat, "generators.StringOps.max_repeat", 16, 0,
+                1024, "largest repeat count in StringOps");
+
 GEN(StringOps) {
   Random& r = ctx.rng();
   Tree* t = T(ctx);
   Expression* s = cg.Value(JsType::kString, 1);
   Expression* v = nullptr;
+  JsType result_type = JsType::kUnknown;
   switch (r.Index(6)) {
     case 0:
       v = mk::Binary(t, BinaryOp::kAdd, s, cg.Value(JsType::kUnknown, 1));
+      result_type = JsType::kString;
       break;
     case 1:
-      v = mk::CallMethod(t, s, "repeat", {cg.Integer()});
+      v = mk::CallMethod(t, s, "repeat",
+                         {mk::Num(t, static_cast<double>(r.Range(
+                                         0, kStringOpsMaxRepeat.AsInt())))});
+      result_type = JsType::kString;
       break;
     case 2:
       v = mk::Index(t, s, cg.Integer());
       break;
     case 3:
-      v = mk::Native(t, r.Pick({"InternalizeString", "FlattenString"}), {s});
+      // `Runtime::IsEnabledForFuzzing` allows these test intrinsics.
+      v = mk::Native(
+          t, r.Pick({"ConstructInternalizedString", "ConstructThinString"}),
+          {s});
+      result_type = JsType::kString;
       break;
-    case 4:
-      v = mk::CallMethod(t, s,
-                         r.Pick({"charCodeAt", "codePointAt", "at", "slice",
-                                 "indexOf", "split"}),
-                         {cg.Value(JsType::kUnknown, 1)});
+    case 4: {
+      const std::string_view method = r.Pick(
+          {"charCodeAt", "codePointAt", "at", "slice", "indexOf", "split"});
+      const bool index_arg = method == "charCodeAt" ||
+                             method == "codePointAt" || method == "at" ||
+                             method == "slice";
+      v = mk::CallMethod(t, s, method,
+                         {index_arg ? cg.ArgumentFor(arg::Index())
+                                    : cg.Value(JsType::kUnknown, 1)});
+      if (method == "at" || method == "slice") {
+        result_type = JsType::kString;
+      } else if (method == "split") {
+        result_type = JsType::kArray;
+      } else {
+        result_type = JsType::kNumber;
+      }
       break;
+    }
     default: {
       Expression* target_str =
           r.Coin() ? s : mk::Str(t, "a\u0301b\u0323c\u0304");
       v = mk::CallMethod(t, target_str, "normalize",
                          {mk::Str(t, r.Pick({"NFC", "NFD", "NFKC", "NFKD"}))});
+      result_type = JsType::kString;
       break;
     }
   }
-  Push(out, cg.Declare(v, JsType::kUnknown, "s"));
+  Push(out, cg.Declare(v, result_type, "s"));
   return true;
 }
 
@@ -6610,6 +6757,13 @@ REDLINE_TUNABLE(kReturnOverrideDiscoveredChance,
                 "probability that a receiver is an object produced by the "
                 "target's own API (DiscoveredValue) rather than "
                 "one of the generic kinds");
+REDLINE_TUNABLE(kReturnOverrideComputedFieldChance,
+                "generators.ReturnOverride.computed_field_chance", 0.25, 0, 1,
+                "probability that a public field uses a computed key");
+REDLINE_TUNABLE(kReturnOverrideFactoryChance,
+                "generators.ReturnOverride.factory_chance", 0.25, 0, 1,
+                "probability that a factory function creates two derived "
+                "classes with computed field keys");
 
 // A derived class whose base constructor returns its argument, so that the
 // derived class's fields and private members are installed on that argument
@@ -6631,10 +6785,41 @@ GEN(ReturnOverride) {
   nested.syntax.strict = true;
   nested.syntax.in_method = true;
   CodeGen inner(nested);
+  const bool use_factory = r.Chance(kReturnOverrideFactoryChance());
+  std::string_view key_param =
+      use_factory ? ctx.builder.FreshName("k") : std::string_view{};
+  GenContext field_parent =
+      use_factory ? ctx.Nested(true, false, false, false) : ctx;
+  if (use_factory) {
+    field_parent.Declare(key_param, JsType::kUnknown);
+  }
   // A field initializer has no `arguments`.
-  GenContext field_ctx = ClassFieldContext(ctx);
+  GenContext field_ctx = ClassFieldContext(field_parent);
   CodeGen field_cg(field_ctx);
+  auto random_field_key = [&]() -> Expression* {
+    switch (r.Index(4)) {
+      case 0: {
+        std::string_view name = cg.PropertyName();
+        if (name == "constructor" || name.starts_with("Symbol.")) {
+          name = "x";
+        }
+        return mk::Str(t, name);
+      }
+      case 1:
+        return mk::Num(t, static_cast<double>(r.Range(0, 4)));
+      case 2:
+        return mk::Unary(t, UnaryOp::kVoid, mk::Num(t, 0));
+      default:
+        return mk::Call(t, mk::Id(t, "Symbol"), {});
+    }
+  };
   std::vector<Node*> members;
+  if (use_factory) {
+    PropertyDefinition* cf = mk::ClassField(
+        t, mk::Id(t, key_param), field_cg.Value(JsType::kUnknown, 1), false);
+    cf->computed = true;
+    members.push_back(cf);
+  }
   struct Accessor {
     std::string_view name;
     int arity;
@@ -6646,8 +6831,15 @@ GEN(ReturnOverride) {
   for (int k = 0; k < n; k++) {
     std::string_view pname = ctx.builder.FreshName("p");
     if (!r.Chance(kReturnOverridePrivateChance())) {
-      members.push_back(
-          mk::ClassField(t, pname, field_cg.Value(JsType::kUnknown, 1)));
+      if (r.Chance(kReturnOverrideComputedFieldChance())) {
+        PropertyDefinition* cf = mk::ClassField(
+            t, random_field_key(), field_cg.Value(JsType::kUnknown, 1), false);
+        cf->computed = true;
+        members.push_back(cf);
+      } else {
+        members.push_back(
+            mk::ClassField(t, pname, field_cg.Value(JsType::kUnknown, 1)));
+      }
       continue;
     }
     if (r.Chance(0.25)) {
@@ -6685,8 +6877,24 @@ GEN(ReturnOverride) {
         MethodKind::kMethod, true));
     accessors.push_back({set, 2});
   }
-  Push(out, mk::ClassDecl(t, cls, mk::Id(t, base), std::move(members)));
-  ctx.Declare(cls, JsType::kClass);
+  std::string_view cls_alt;
+  if (use_factory) {
+    std::string_view factory = ctx.builder.FreshName("mk");
+    Push(out, mk::FunctionDecl(t, factory, {key_param},
+                               {mk::Return(t, mk::Class(t, "", mk::Id(t, base),
+                                                        std::move(members)))}));
+    ctx.Declare(factory, JsType::kFunction);
+    Push(out, mk::Const(t, cls,
+                        mk::Call(t, mk::Id(t, factory), {random_field_key()})));
+    ctx.Declare(cls, JsType::kClass, true);
+    cls_alt = ctx.builder.FreshName("D");
+    Push(out, mk::Const(t, cls_alt,
+                        mk::Call(t, mk::Id(t, factory), {random_field_key()})));
+    ctx.Declare(cls_alt, JsType::kClass, true);
+  } else {
+    Push(out, mk::ClassDecl(t, cls, mk::Id(t, base), std::move(members)));
+    ctx.Declare(cls, JsType::kClass);
+  }
   struct Receiver {
     Expression* value;
     const DiscoveredApi* source;  // the API it came from, if any
@@ -6701,7 +6909,7 @@ GEN(ReturnOverride) {
     // without introspection it falls through to a plain object.
     int kind = r.Chance(kReturnOverrideDiscoveredChance())
                    ? 5
-                   : static_cast<int>(r.Index(10));
+                   : static_cast<int>(r.Index(11));
     switch (kind) {
       case 0:
         receiver = cg.Variable();
@@ -6757,6 +6965,13 @@ GEN(ReturnOverride) {
              new_target});
         break;
       }
+      case 9:
+        receiver = mk::Member(
+            t,
+            mk::Id(t, r.Pick({"Array", "Object", "String", "Number", "Function",
+                              "RegExp", "Map", "Set", "Promise", "Error"})),
+            "prototype");
+        break;
       default:
         receiver = cg.ObjectLike();
         break;
@@ -6771,22 +6986,30 @@ GEN(ReturnOverride) {
   auto guarded = [&](Expression* e) {
     return mk::Try(t, {mk::ExprStmt(t, e)}, ctx.builder.FreshName("e"), {});
   };
-  auto accessor_calls = [&](std::string_view rv, Statements* steps) {
+  auto accessor_calls = [&](std::string_view target_cls, std::string_view rv,
+                            Statements* steps) {
     for (const Accessor& a : accessors) {
       std::vector<Expression*> args = {mk::Id(t, rv)};
       if (a.arity > 1) {
         args.push_back(cg.Value(JsType::kUnknown, 1));
       }
-      steps->push_back(
-          guarded(mk::CallMethod(t, mk::Id(t, cls), a.name, std::move(args))));
+      steps->push_back(guarded(
+          mk::CallMethod(t, mk::Id(t, target_cls), a.name, std::move(args))));
     }
   };
-  for (const Receiver& receiver : receivers) {
+  for (size_t ri = 0; ri < receivers.size(); ++ri) {
+    const Receiver& receiver = receivers[ri];
+    const std::string_view target_cls =
+        (!cls_alt.empty() &&
+         (ri % 2 == 1 || (receivers.size() == 1 && r.Coin())))
+            ? cls_alt
+            : cls;
     std::string_view rv = ctx.builder.FreshName("r");
     loop_body.push_back(mk::Let(t, rv, nullptr));
     loop_body.push_back(guarded(mk::Assign(t, mk::Id(t, rv), receiver.value)));
-    loop_body.push_back(guarded(mk::New(t, mk::Id(t, cls), {mk::Id(t, rv)})));
-    accessor_calls(rv, &loop_body);
+    loop_body.push_back(
+        guarded(mk::New(t, mk::Id(t, target_cls), {mk::Id(t, rv)})));
+    accessor_calls(target_cls, rv, &loop_body);
     // Hand the object to the embedder in between (an API that changes
     // its state, say) and read the members back afterwards; twice, so
     // that a state can be left and entered again.
@@ -6798,7 +7021,7 @@ GEN(ReturnOverride) {
         break;
       }
       loop_body.push_back(guarded(embedder));
-      accessor_calls(rv, &loop_body);
+      accessor_calls(target_cls, rv, &loop_body);
     }
   }
   std::string_view i = ctx.builder.FreshName("i");
@@ -7175,16 +7398,126 @@ REDLINE_TUNABLE(kWorkerTerminateChance,
 REDLINE_TUNABLE(kWorkerMaxStatements, "generators.WorkerSpawn.max_statements",
                 4, 1, 32, "most generated statements inside a worker handler");
 
+thread_local bool g_in_worker = false;
+
+// Stops recursive worker generation inside a worker callback.
+struct WorkerGuard {
+  explicit WorkerGuard(bool* f) : flag(f) { *flag = true; }
+  ~WorkerGuard() { *flag = false; }
+  bool* flag;
+};
+
+struct SharedViewKind {
+  const char* name;
+  int shift;
+  bool is_bigint;
+};
+
+SharedViewKind PickSharedViewKind(Random& r, const Environment& env) {
+  static constexpr SharedViewKind kBaseKinds[] = {
+      {"Int8Array", 0, false},         {"Uint8Array", 0, false},
+      {"Uint8ClampedArray", 0, false}, {"Int16Array", 1, false},
+      {"Uint16Array", 1, false},       {"Int32Array", 2, false},
+      {"Uint32Array", 2, false},       {"Float32Array", 2, false},
+      {"Float64Array", 3, false},      {"BigInt64Array", 3, true},
+      {"BigUint64Array", 3, true},
+  };
+  const bool has_f16 = env.Global("Float16Array") != nullptr;
+  const size_t total = std::size(kBaseKinds) + (has_f16 ? 1u : 0u);
+  const size_t pick = r.Index(total);
+  if (pick == std::size(kBaseKinds)) {
+    return {"Float16Array", 1, false};
+  }
+  return kBaseKinds[pick];
+}
+
+// Emits one `TypedArray` view over `buffer_name`. Pass `aligned` as false when
+// the caller reuses `buffer_name` and its byte length can be unaligned.
+Expression* MakeSharedView(Tree* t, std::string_view buffer_name,
+                           const SharedViewKind& kind, bool aligned) {
+  std::vector<Expression*> args = {mk::Id(t, buffer_name)};
+  if (!aligned && kind.shift > 0) {
+    args.push_back(mk::Num(t, 0));
+    args.push_back(
+        mk::Binary(t, BinaryOp::kShiftRightLogical,
+                   mk::Member(t, mk::Id(t, buffer_name), "byteLength"),
+                   mk::Num(t, static_cast<double>(kind.shift))));
+  }
+  return mk::New(t, mk::Id(t, kind.name), std::move(args));
+}
+
+// Emits one bounded write to the shared view inside a worker loop.
+Statement* MakeSharedBufferStep(Tree* t, Random& r, std::string_view buf_name,
+                                std::string_view view_name,
+                                std::string_view atomic_name,
+                                std::string_view index_name,
+                                const SharedViewKind& kind) {
+  auto elem_val = [&]() -> Expression* {
+    Expression* idx = mk::Id(t, index_name);
+    if (kind.is_bigint) {
+      return mk::Call(t, mk::Id(t, "BigInt"), {idx});
+    }
+    return idx;
+  };
+  switch (r.Index(5)) {
+    case 0: {
+      std::string_view op = r.Pick({"add", "sub", "xor", "store", "exchange"});
+      Expression* slot =
+          mk::Binary(t, BinaryOp::kMod, mk::Id(t, index_name),
+                     mk::Member(t, mk::Id(t, atomic_name), "length"));
+      Expression* call =
+          mk::CallMethod(t, mk::Id(t, "Atomics"), op,
+                         {mk::Id(t, atomic_name), slot, mk::Id(t, index_name)});
+      return mk::If(t,
+                    mk::Binary(t, BinaryOp::kStrictNotEq,
+                               mk::Member(t, mk::Id(t, atomic_name), "length"),
+                               mk::Num(t, 0)),
+                    mk::Block(t, {mk::ExprStmt(t, call)}));
+    }
+    case 1: {
+      Expression* slot =
+          mk::Binary(t, BinaryOp::kMod, mk::Id(t, index_name),
+                     mk::Member(t, mk::Id(t, view_name), "length"));
+      return mk::ExprStmt(
+          t,
+          mk::Assign(t, mk::Index(t, mk::Id(t, view_name), slot), elem_val()));
+    }
+    case 2:
+      return mk::ExprStmt(
+          t, mk::CallMethod(t, mk::Id(t, view_name), "fill", {elem_val()}));
+    case 3:
+      return mk::ExprStmt(t,
+                          mk::CallMethod(t, mk::Id(t, view_name), "copyWithin",
+                                         {mk::Num(t, 0), mk::Num(t, 1)}));
+    default:
+      return mk::If(
+          t,
+          mk::Logical(
+              t, LogicalOp::kAnd,
+              mk::Member(t, mk::Id(t, buf_name), "growable"),
+              mk::Binary(t, BinaryOp::kLessThan,
+                         mk::Member(t, mk::Id(t, buf_name), "byteLength"),
+                         mk::Member(t, mk::Id(t, buf_name), "maxByteLength"))),
+          mk::Block(
+              t, {mk::ExprStmt(
+                     t, mk::CallMethod(
+                            t, mk::Id(t, buf_name), "grow",
+                            {mk::CallMethod(
+                                t, mk::Id(t, "Math"), "min",
+                                {mk::Binary(t, BinaryOp::kAdd,
+                                            mk::Member(t, mk::Id(t, buf_name),
+                                                       "byteLength"),
+                                            mk::Num(t, 8)),
+                                 mk::Member(t, mk::Id(t, buf_name),
+                                            "maxByteLength")})}))}));
+  }
+}
+
 GEN(WorkerSpawn) {
-  static thread_local bool in_worker = false;
-  if (in_worker) {
+  if (g_in_worker) {
     return false;
   }
-  struct WorkerGuard {
-    explicit WorkerGuard(bool* f) : flag(f) { *flag = true; }
-    ~WorkerGuard() { *flag = false; }
-    bool* flag;
-  } guard(&in_worker);
+  WorkerGuard guard(&g_in_worker);
 
   Tree* t = T(ctx);
   Random& r = ctx.rng();
@@ -7303,6 +7636,238 @@ GEN(WorkerSpawn) {
   return true;
 }
 
+REDLINE_TUNABLE(kConcurrentWorkerReuseChance,
+                "generators.ConcurrentWorker.reuse_chance", 0.25, 0, 1,
+                "probability to reuse a visible SharedArrayBuffer");
+REDLINE_TUNABLE(kConcurrentWorkerGrowableChance,
+                "generators.ConcurrentWorker.growable_chance", 0.3, 0, 1,
+                "probability that a new SharedArrayBuffer is growable");
+REDLINE_TUNABLE(kConcurrentWorkerMaxBytes,
+                "generators.ConcurrentWorker.max_bytes", 4096, 16, 1048576,
+                "largest byte length of a new SharedArrayBuffer");
+REDLINE_TUNABLE(kConcurrentWorkerPowerOfTwoChance,
+                "generators.ConcurrentWorker.power_of_two_chance", 0.5, 0, 1,
+                "probability that a new SharedArrayBuffer uses a power of two "
+                "byte length");
+REDLINE_TUNABLE(kConcurrentWorkerMaxWorkerIters,
+                "generators.ConcurrentWorker.max_worker_iterations", 128, 1,
+                1024, "most loop iterations in the worker handler");
+REDLINE_TUNABLE(kConcurrentWorkerMaxMainIters,
+                "generators.ConcurrentWorker.max_main_iterations", 16, 1, 256,
+                "most loop iterations on the main thread");
+REDLINE_TUNABLE(kConcurrentWorkerMaxStatements,
+                "generators.ConcurrentWorker.max_statements", 4, 1, 16,
+                "most generated statements in each concurrent loop body");
+
+// Starts a worker that updates a `SharedArrayBuffer` while the main thread
+// runs generated statements on a view of the same buffer. A `postMessage`
+// handshake waits for the worker to start. A `finally` block sets the stop
+// word and calls `terminate`.
+GEN(ConcurrentWorker) {
+  if (g_in_worker) {
+    return false;
+  }
+  WorkerGuard guard(&g_in_worker);
+
+  Tree* t = T(ctx);
+  Random& r = ctx.rng();
+  std::string_view sab_name;
+  bool aligned = true;
+  if (cg.HasVariable(JsType::kSharedArrayBuffer) &&
+      r.Chance(kConcurrentWorkerReuseChance())) {
+    if (Identifier* existing = cg.Variable(JsType::kSharedArrayBuffer)) {
+      sab_name = existing->name;
+      aligned = false;
+    }
+  }
+  if (sab_name.empty()) {
+    const int64_t max_bytes =
+        std::max<int64_t>(16, (kConcurrentWorkerMaxBytes.AsInt() / 8) * 8);
+    int64_t bytes = 16;
+    if (r.Chance(kConcurrentWorkerPowerOfTwoChance())) {
+      int max_shift = 0;
+      while ((int64_t{16} << (max_shift + 1)) <= max_bytes) {
+        max_shift++;
+      }
+      bytes = int64_t{16} << r.Range(0, max_shift);
+    } else {
+      bytes = 8 * r.Range(2, max_bytes / 8);
+    }
+    std::vector<Expression*> sab_args = {
+        mk::Num(t, static_cast<double>(bytes))};
+    if (r.Chance(kConcurrentWorkerGrowableChance())) {
+      const int64_t extra = 8 * r.Range(1, std::max<int64_t>(1, max_bytes / 8));
+      sab_args.push_back(mk::Object(
+          t, {mk::Prop(t, "maxByteLength",
+                       mk::Num(t, static_cast<double>(bytes + extra)))}));
+    }
+    sab_name = ctx.builder.FreshName("sab");
+    Push(out, mk::Let(t, sab_name,
+                      mk::New(t, mk::Id(t, "SharedArrayBuffer"),
+                              std::move(sab_args))));
+    ctx.Declare(sab_name, JsType::kSharedArrayBuffer);
+  }
+
+  const SharedViewKind main_kind = PickSharedViewKind(r, ctx.env);
+  const std::string_view view_name = ctx.builder.FreshName("view");
+  if (aligned) {
+    Push(out,
+         mk::Let(t, view_name, MakeSharedView(t, sab_name, main_kind, true)));
+  } else {
+    Push(out, mk::Let(t, view_name, mk::Null(t)));
+    Push(out,
+         mk::Try(
+             t,
+             {mk::ExprStmt(
+                 t, mk::Assign(t, mk::Id(t, view_name),
+                               MakeSharedView(t, sab_name, main_kind, false)))},
+             ctx.builder.FreshName("err"), {}));
+  }
+  ctx.Declare(view_name, JsType::kTypedArray);
+
+  const std::string_view ctrl_name = ctx.builder.FreshName("ctrl");
+  Push(out, mk::Let(t, ctrl_name,
+                    mk::New(t, mk::Id(t, "Int32Array"),
+                            {mk::New(t, mk::Id(t, "SharedArrayBuffer"),
+                                     {mk::Num(t, 4)})})));
+
+  // Worker isolate sees no outer lexical bindings.
+  const std::string_view e_name = ctx.builder.FreshName("e");
+  const std::string_view d_name = ctx.builder.FreshName("d");
+  const std::string_view wb_name = ctx.builder.FreshName("b");
+  const std::string_view wc_name = ctx.builder.FreshName("c");
+  const std::string_view wv_name = ctx.builder.FreshName("wv");
+  const std::string_view ai_name = ctx.builder.FreshName("ai");
+  const std::string_view wi_name = ctx.builder.FreshName("i");
+  const SharedViewKind worker_kind = PickSharedViewKind(r, ctx.env);
+  const SharedViewKind atomic_kind = {"Int32Array", 2, false};
+
+  Statements setup = {
+      mk::Const(t, d_name, mk::Member(t, mk::Id(t, e_name), "data")),
+      mk::ExprStmt(t,
+                   mk::Assign(t, mk::Id(t, wb_name),
+                              mk::Index(t, mk::Id(t, d_name), mk::Num(t, 0)))),
+      mk::ExprStmt(t, mk::Assign(t, mk::Id(t, wc_name),
+                                 mk::New(t, mk::Id(t, "Int32Array"),
+                                         {mk::Index(t, mk::Id(t, d_name),
+                                                    mk::Num(t, 1))}))),
+      mk::ExprStmt(t,
+                   mk::Assign(t, mk::Id(t, wv_name),
+                              MakeSharedView(t, wb_name, worker_kind, false))),
+      mk::ExprStmt(t,
+                   mk::Assign(t, mk::Id(t, ai_name),
+                              MakeSharedView(t, wb_name, atomic_kind, false))),
+  };
+
+  GenContext wctx(ctx.builder, ctx.generators, ctx.env);
+  wctx.syntax.in_function = true;
+  wctx.syntax.strict = ctx.syntax.strict;
+  wctx.syntax.has_this = true;
+  wctx.syntax.has_arguments = true;
+  wctx.syntax.in_loop = true;
+  wctx.natives = ctx.natives;
+  wctx.depth = ctx.depth + 1;
+  wctx.max_depth = ctx.max_depth;
+  wctx.Declare(wi_name, JsType::kNumber, /*is_constant=*/true);
+  wctx.Declare(wb_name, JsType::kSharedArrayBuffer, /*is_constant=*/true);
+  wctx.Declare(wv_name, JsType::kTypedArray, /*is_constant=*/true);
+  CodeGen wcg(wctx);
+
+  Statements wstep = {MakeSharedBufferStep(t, r, wb_name, wv_name, ai_name,
+                                           wi_name, worker_kind)};
+  Statements wgen = wcg.Body(
+      wctx, 1 + r.SmallCount(kConcurrentWorkerMaxStatements.AsInt() - 1));
+  wstep.insert(wstep.end(), wgen.begin(), wgen.end());
+
+  const int worker_iters = static_cast<int>(r.Range(
+      1, std::max<int64_t>(1, kConcurrentWorkerMaxWorkerIters.AsInt())));
+  Statement* wloop = mk::For(
+      t, mk::Let(t, wi_name, mk::Num(t, 0)),
+      mk::Logical(
+          t, LogicalOp::kAnd,
+          mk::Binary(t, BinaryOp::kLessThan, mk::Id(t, wi_name),
+                     mk::Num(t, static_cast<double>(worker_iters))),
+          mk::Binary(t, BinaryOp::kStrictEq,
+                     mk::CallMethod(t, mk::Id(t, "Atomics"), "load",
+                                    {mk::Id(t, wc_name), mk::Num(t, 0)}),
+                     mk::Num(t, 0))),
+      mk::Update(t, UpdateOp::kIncrement, false, mk::Id(t, wi_name)),
+      mk::Block(
+          t, {mk::Try(t, std::move(wstep), ctx.builder.FreshName("err"), {})}));
+
+  Statements onmsg_body = {
+      mk::Let(t, wb_name, mk::Null(t)),
+      mk::Let(t, wc_name, mk::Null(t)),
+      mk::Let(t, wv_name, mk::Null(t)),
+      mk::Let(t, ai_name, mk::Null(t)),
+      mk::Try(t, std::move(setup), ctx.builder.FreshName("err"), {}),
+      mk::Try(t,
+              {mk::ExprStmt(
+                  t, mk::Call(t, mk::Id(t, "postMessage"), {mk::Num(t, 0)}))},
+              ctx.builder.FreshName("err"), {}),
+      mk::If(
+          t,
+          mk::Logical(t, LogicalOp::kAnd,
+                      mk::Logical(t, LogicalOp::kAnd,
+                                  mk::Binary(t, BinaryOp::kStrictNotEq,
+                                             mk::Id(t, wc_name), mk::Null(t)),
+                                  mk::Binary(t, BinaryOp::kStrictNotEq,
+                                             mk::Id(t, wv_name), mk::Null(t))),
+                      mk::Binary(t, BinaryOp::kStrictNotEq, mk::Id(t, ai_name),
+                                 mk::Null(t))),
+          mk::Block(t, {wloop})),
+  };
+
+  Expression* worker_fn = mk::Function(
+      t, "", {},
+      {mk::ExprStmt(
+          t,
+          mk::Assign(t, mk::Member(t, mk::Id(t, "globalThis"), "onmessage"),
+                     mk::Function(t, "", {e_name}, std::move(onmsg_body))))});
+  Expression* worker_opts =
+      mk::Object(t, {mk::Prop(t, "type", mk::Str(t, "function"))});
+  const std::string_view w_name = ctx.builder.FreshName("w");
+  Push(out, mk::Let(t, w_name,
+                    mk::New(t, mk::Id(t, "Worker"), {worker_fn, worker_opts})));
+
+  GenContext mctx = ctx.Inner(/*in_loop=*/true, /*in_switch=*/false);
+  const std::string_view mj_name = ctx.builder.FreshName("j");
+  CodeGen mcg(mctx);
+  Statements mgen = mcg.Body(
+      mctx, 1 + r.SmallCount(kConcurrentWorkerMaxStatements.AsInt() - 1));
+  const int main_iters = static_cast<int>(
+      r.Range(1, std::max<int64_t>(1, kConcurrentWorkerMaxMainIters.AsInt())));
+  Statement* mloop = mk::For(
+      t, mk::Let(t, mj_name, mk::Num(t, 0)),
+      mk::Binary(t, BinaryOp::kLessThan, mk::Id(t, mj_name),
+                 mk::Num(t, static_cast<double>(main_iters))),
+      mk::Update(t, UpdateOp::kIncrement, false, mk::Id(t, mj_name)),
+      mk::Block(
+          t, {mk::Try(t, std::move(mgen), ctx.builder.FreshName("err"), {})}));
+
+  Statements run_body = {
+      mk::ExprStmt(
+          t,
+          mk::CallMethod(
+              t, mk::Id(t, w_name), "postMessage",
+              {mk::Array(t, {mk::Id(t, sab_name),
+                             mk::Member(t, mk::Id(t, ctrl_name), "buffer")})})),
+      mk::ExprStmt(t, mk::CallMethod(t, mk::Id(t, w_name), "getMessage", {})),
+      mloop,
+  };
+  Statements fin_body = {
+      mk::Try(t,
+              {mk::ExprStmt(t, mk::CallMethod(t, mk::Id(t, "Atomics"), "store",
+                                              {mk::Id(t, ctrl_name),
+                                               mk::Num(t, 0), mk::Num(t, 1)}))},
+              ctx.builder.FreshName("err"), {}),
+      mk::ExprStmt(t, mk::CallMethod(t, mk::Id(t, w_name), "terminate", {})),
+  };
+  Push(out, mk::Try(t, std::move(run_body), ctx.builder.FreshName("err"), {},
+                    &fin_body));
+  return true;
+}
+
 #undef GEN
 
 }  // namespace
@@ -7389,8 +7954,9 @@ std::unique_ptr<GeneratorSet> GeneratorSet::CreateDefault() {
   add("TypeCheck", "typeof / instanceof / in", 1, kNoRequirement, GenTypeCheck);
   add("SpreadCall", "f(...arr) / o.m(...arr)", 1, kNoRequirement,
       GenSpreadCall);
-  add("StringOps", "string concatenation, indexing, cons/flat strings", 1.5,
-      kNoRequirement, GenStringOps);
+  add("StringOps",
+      "string concatenation, indexing, and string representation intrinsics",
+      1.5, kNoRequirement, GenStringOps);
   add("TypedArrayOps", "typed array element access, detach, views", 1.5,
       kNoRequirement, GenTypedArrayOps);
   add("MapSetOps", "Map/Set basic and ES2025 set/insert operations", 1,
@@ -7411,6 +7977,9 @@ std::unique_ptr<GeneratorSet> GeneratorSet::CreateDefault() {
       kNoRequirement, GenWasmModule);
   add("V8WasmModule", "WebAssembly module from V8's random module generator", 0,
       kNeedsV8WasmRandomFuzzer, GenV8WasmModule);
+  add("WasmGcTypeFlow",
+      "WebAssembly GC module with subtype hierarchies and narrowing branches",
+      0, kNoRequirement, GenWasmGcTypeFlow);
   add("Iteration", "Array.from / [...x] / Object.keys", 1, kNoRequirement,
       GenIteration);
   add("DiscoveredApi", "new X()/X.m()/ns.f() for builtins the target reported",
@@ -7509,8 +8078,7 @@ std::unique_ptr<GeneratorSet> GeneratorSet::CreateDefault() {
   add("AsyncIife", "(async () => { ... await ... })()", 1, kRecursive,
       GenAsyncIife);
   add("GeneratorIterate",
-      "function* g(a) {...}; for (const x of g(v)) / it.next(), sometimes "
-      "optimized",
+      "sync or async generator g(a), iterated or stepped, sometimes optimized",
       1, kRecursive, GenGeneratorIterate);
   add("PromiseThen", "promise.then(v => ..., e => ...)", 1, kRecursive,
       GenPromiseThen);
@@ -7519,6 +8087,9 @@ std::unique_ptr<GeneratorSet> GeneratorSet::CreateDefault() {
     add(g.name, g.description, g.weight, g.requirements, g.fn);
   }
   add("WorkerSpawn", "spawn a WebWorker", 1.0, kRecursive, GenWorkerSpawn);
+  add("ConcurrentWorker",
+      "run a worker and the main thread concurrently on a SharedArrayBuffer", 0,
+      kRecursive, GenConcurrentWorker);
   add("ArrowStore", "store an object or smi to an arrow function", 1.0,
       kNoRequirement, GenArrowStore);
   add("DynamicFunctionTransition", "dynamic function with map transition", 1.0,
@@ -7545,6 +8116,9 @@ std::unique_ptr<GeneratorSet> GeneratorSet::CreateDefault() {
   add("DynamicImport",
       "dynamic import() / import.defer() with inline data URL or bundle target",
       0.0, kNoRequirement, GenDynamicImport);
+  add("SandboxCorrupt",
+      "try-guarded Sandbox memory traversal and mutation calls", 0.0,
+      kNoRequirement, GenSandboxCorrupt);
   std::string error;
   if (!set->SetSelector(
           std::make_unique<WeightedSelector<Generator>>(

@@ -33,12 +33,14 @@
 #include "experimental/redline/corpus/corpus.h"
 #include "experimental/redline/engine/amplifier.h"
 #include "experimental/redline/engine/config.h"
+#include "experimental/redline/engine/d8_flags.h"
 #include "experimental/redline/engine/fuzzer.h"
 #include "experimental/redline/engine/prelude.h"
 #include "experimental/redline/engine/stages.h"
 #include "experimental/redline/fast/lexer.h"
 #include "experimental/redline/fast/parser.h"
 #include "experimental/redline/fast/printer.h"
+#include "experimental/redline/fast/requirements.h"
 #include "experimental/redline/generators/codegen.h"
 #include "experimental/redline/generators/generator.h"
 #include "experimental/redline/generators/values_generators.h"
@@ -440,6 +442,65 @@ void CheckConfigErrors(Checker* checker) {
        R"({"mutators": {"strategy": "weighted", "params": {"weights": {"Splice": "many"}}}})",
        false, "weight of 'Splice' must be a non-negative number"},
   };
+  {
+    auto load_env = [](const char* text, FuzzConfig* cfg) -> std::string {
+      JsonValue json;
+      std::string err;
+      if (!JsonValue::Parse(text, &json, &err)) {
+        return err;
+      }
+      return FuzzConfig::LoadJsonForTest(json, cfg, &err) ? "" : err;
+    };
+    FuzzConfig cfg;
+    const bool basic_ok =
+        load_env(R"({"d8_env": ["FOO=bar=baz", "EMPTY="]})", &cfg).empty() &&
+        cfg.target.extra_env.size() == 2 &&
+        cfg.target.extra_env[0].first == "FOO" &&
+        cfg.target.extra_env[0].second == "bar=baz" &&
+        cfg.target.extra_env[1].first == "EMPTY" &&
+        cfg.target.extra_env[1].second.empty() &&
+        !load_env(R"({"d8_env": "FOO=bar"})", &cfg).empty() &&
+        !load_env(R"({"d8_env": [123]})", &cfg).empty() &&
+        !load_env(R"({"d8_env": ["NOEQUALS"]})", &cfg).empty() &&
+        !load_env(R"({"d8_env": ["=emptykey"]})", &cfg).empty();
+    FuzzConfig layered;
+    std::string layer_err;
+    const char* layer_argv[] = {
+        "redline",
+        "fuzz",
+        "--preset=tsan",
+        R"(--config={"d8_env": ["TSAN_OPTIONS=suppressions=/x", "FOO=1"]})",
+        "--d8-env=TSAN_OPTIONS=halt_on_error=0",
+        "--d8-env=FOO=2",
+    };
+    const bool layer_loaded =
+        FuzzConfig::Load(Flags::Parse(6, layer_argv, 2), &layered, &layer_err,
+                         /*for_run=*/false);
+    auto find_env = [](const FuzzConfig& c,
+                       std::string_view key) -> std::string {
+      for (const auto& [k, v] : c.target.extra_env) {
+        if (k == key) return v;
+      }
+      return "<missing>";
+    };
+    const bool layer_ok =
+        layer_loaded &&
+        find_env(layered, "TSAN_OPTIONS") ==
+            "halt_on_error=1:abort_on_error=1:suppressions=/x:"
+            "halt_on_error=0" &&
+        find_env(layered, "FOO") == "2";
+    FuzzConfig bad_cli;
+    std::string bad_cli_err;
+    const char* bad_argv[] = {"redline", "fuzz", "--d8-env==emptykey"};
+    const bool bad_cli_rejected =
+        !FuzzConfig::Load(Flags::Parse(3, bad_argv, 2), &bad_cli, &bad_cli_err,
+                          /*for_run=*/false);
+    TunableRegistry::Instance().Reset();
+    checker->Check(
+        "config: d8_env validates entries and merges across layers",
+        basic_ok && layer_ok && bad_cli_rejected,
+        layer_err.empty() ? "d8_env validation or layering failed" : layer_err);
+  }
   for (const Case& c : cases) {
     std::string error = SelectionError(c.json);
     bool ok = c.accepted ? error.empty()
@@ -1528,9 +1589,6 @@ const UngeneratedKind kUngeneratedKinds[] = {
      "static re-export namespace declaration at module top level, synthesized "
      "by ModuleGraph"},
     {"EmptyStatement", "`;` has no behaviour to test"},
-    {"DebuggerStatement",
-     "`debugger;` does nothing without an attached debugger, and d8 runs "
-     "without one"},
 };
 
 // Which node kinds appear in the code of any generator.
@@ -1795,6 +1853,57 @@ void CheckEdgeCases(Checker* checker) {
             : StringPrintf("bad_arrow=%d printed=`%s`",
                            bad_arrow_rejected ? 1 : 0, paren_printed.c_str()));
 
+    // Keep parentheses on function expressions for the eager-compile hint.
+    auto parse_and_print = [&](std::string_view src, bool is_module,
+                               std::string* out_err) -> std::string {
+      fast::ParseError local_err;
+      auto parsed = is_module
+                        ? fast::Parser::ParseModule(src, opts, &local_err)
+                        : fast::Parser::ParseScript(src, opts, &local_err);
+      if (parsed == nullptr) {
+        *out_err = local_err.message;
+        return "";
+      }
+      auto copy = parsed->Copy();
+      return copy != nullptr ? fast::Print(copy->root()) : "";
+    };
+    std::string fn_err, mod_err, mod_call_err;
+    const std::string paren_fn_printed = parse_and_print(
+        "let f = (function() {}); let g = function() {}; "
+        "let h = ((function() {})); let af = (async function*() {}); "
+        "(function() {}); (function() {})(); (function() {}()); "
+        "new (function() {})(); async(function() {});",
+        false, &fn_err);
+    const std::string paren_mod_printed =
+        parse_and_print("export default (function() {});", true, &mod_err);
+    const std::string paren_mod_call_printed = parse_and_print(
+        "export default (function() {})();", true, &mod_call_err);
+    const bool paren_fn_ok =
+        paren_fn_printed.find("let f = (function() {});") !=
+            std::string::npos &&
+        paren_fn_printed.find("let g = function() {};") != std::string::npos &&
+        paren_fn_printed.find("let h = (function() {});") !=
+            std::string::npos &&
+        paren_fn_printed.find("let af = (async function*() {});") !=
+            std::string::npos &&
+        paren_fn_printed.find("\n(function() {});\n") != std::string::npos &&
+        paren_fn_printed.find("\n(function() {})();\n") != std::string::npos &&
+        paren_fn_printed.find("\n(function() {}());\n") != std::string::npos &&
+        paren_fn_printed.find("((function") == std::string::npos &&
+        paren_fn_printed.find("new (function() {})();") != std::string::npos &&
+        paren_fn_printed.find("async(function() {});") != std::string::npos &&
+        paren_mod_printed == "export default (function() {});\n" &&
+        paren_mod_call_printed == "export default (function() {})();\n";
+    checker->Check(
+        "printer: parenthesized function expressions stay "
+        "parenthesized without double wrapping",
+        paren_fn_ok,
+        StringPrintf("fn=`%s` fn_err=`%s` mod=`%s` mod_err=`%s` mod_call=`%s` "
+                     "mod_call_err=`%s`",
+                     paren_fn_printed.c_str(), fn_err.c_str(),
+                     paren_mod_printed.c_str(), mod_err.c_str(),
+                     paren_mod_call_printed.c_str(), mod_call_err.c_str()));
+
     std::string deep = "let x = 0";
     for (int i = 0; i < 1300; i++) {
       deep += " + 1";
@@ -2032,10 +2141,6 @@ let r1 = target(g1, 4);
   };
   fast::FunctionDeclaration* orig_target =
       find_fn(program->tree().root(), "target");
-  const uint32_t target_body_id =
-      orig_target != nullptr && orig_target->body != nullptr
-          ? orig_target->body->id
-          : 0;
   std::vector<std::string> orig_outside;
   for (fast::Statement* s : program->tree().root()->body) {
     if (s != orig_target) {
@@ -2063,11 +2168,22 @@ let r1 = target(g1, 4);
     int mutated = 0;
     for (int i = 0; i < 25 && focus_ok; i++) {
       Random rng(kSeed + 500 + static_cast<uint64_t>(i));
-      std::string detail;
-      std::unique_ptr<fast::Tree> tree =
-          ApplyMutation(*m, *program, use_partner, rng, env, *generators,
-                        /*rounds=*/1, &detail, nullptr, target_body_id);
-      if (tree == nullptr) {
+      std::unique_ptr<fast::Tree> tree = program->CopyTree();
+      Builder builder(tree.get(), &rng, &env);
+      fast::FunctionDeclaration* focus_target = find_fn(tree->root(), "target");
+      if (focus_target == nullptr || focus_target->body == nullptr) {
+        focus_ok = false;
+        focus_err = "missing target body";
+        break;
+      }
+      builder.SetFocusSubtree(focus_target->body);
+      MutationContext ctx;
+      ctx.partner = use_partner;
+      ctx.env = &env;
+      ctx.generators = generators.get();
+      // Call `Mutate` directly so an offline generator no-op does not invoke
+      // `ApplyMutation`'s unfocused full-tree fallback.
+      if (!m->Mutate(builder, ctx)) {
         continue;
       }
       mutated++;
@@ -2325,23 +2441,27 @@ let r1 = target(g1, 4);
       return ok;
     };
     double maglev_fc = -1.0;
+    double turbofan_fc = -1.0;
     double turbolev_fc = -1.0;
     double default_fc = -1.0;
     double fuzzilli_fc = -1.0;
     std::string preset_err;
     bool presets_ok = preset_focus("maglev", &maglev_fc, &preset_err) &&
+                      preset_focus("turbofan", &turbofan_fc, &preset_err) &&
                       preset_focus("turbolev", &turbolev_fc, &preset_err) &&
                       preset_focus("default", &default_fc, &preset_err) &&
                       preset_focus("fuzzilli", &fuzzilli_fc, &preset_err) &&
-                      maglev_fc == 0.3 && turbolev_fc == 0.3 &&
-                      default_fc == 0.0 && fuzzilli_fc == 0.0;
+                      maglev_fc == 0.3 && turbofan_fc == 0.3 &&
+                      turbolev_fc == 0.3 && default_fc == 0.0 &&
+                      fuzzilli_fc == 0.0;
     checker->Check(
-        "focus: maglev and turbolev presets set focus_chain to 0.3, default "
-        "and fuzzilli keep 0.0",
+        "focus: maglev, turbofan and turbolev presets set focus_chain to 0.3, "
+        "default and fuzzilli keep 0.0",
         presets_ok,
         preset_err.empty()
-            ? StringPrintf("maglev=%g turbolev=%g default=%g fuzzilli=%g",
-                           maglev_fc, turbolev_fc, default_fc, fuzzilli_fc)
+            ? StringPrintf(
+                  "maglev=%g turbofan=%g turbolev=%g default=%g fuzzilli=%g",
+                  maglev_fc, turbofan_fc, turbolev_fc, default_fc, fuzzilli_fc)
             : preset_err);
   }
 }
@@ -2753,6 +2873,159 @@ void CheckBuiltinsAndWorkers(Checker* checker) {
   checker->Check("OsrLoop: emits %OptimizeOsr(1)", osr_ok,
                  osr_ok ? "" : "missing %OptimizeOsr(1)");
 
+  auto check_async_gen = [&](int n, auto setup, bool allow_for_await,
+                             bool require_for_await, bool require_next,
+                             std::string* why) -> bool {
+    Generator* gen = generators->Find("GeneratorIterate");
+    if (gen == nullptr) {
+      *why = "missing GeneratorIterate";
+      return false;
+    }
+    bool saw_for_await = false;
+    bool saw_next = false;
+    auto has_for_await_stmt = [](const auto& self,
+                                 const fast::Statement* stmt) -> bool {
+      if (const auto* fof = stmt->As<fast::ForOfStatement>()) {
+        return fof->is_await;
+      }
+      if (const auto* loop = stmt->As<fast::ForStatement>()) {
+        return loop->body != nullptr && self(self, loop->body);
+      }
+      if (const auto* block = stmt->As<fast::BlockStatement>()) {
+        return std::any_of(
+            block->body.begin(), block->body.end(),
+            [&](const fast::Statement* s) { return self(self, s); });
+      }
+      return false;
+    };
+    for (int i = 0; i < n; i++) {
+      auto tree = std::make_unique<fast::Tree>();
+      tree->set_root(tree->New<fast::Program>());
+      Builder builder(tree.get(), &rng, &env);
+      GenContext ctx(builder, *generators, env);
+      ctx.out = &tree->root()->body;
+      setup(ctx);
+      if (!gen->Generate(ctx, ctx.out) || ctx.out->empty()) {
+        *why = "generation failed";
+        return false;
+      }
+      std::string src = fast::Print(tree->root());
+      std::string parse_src =
+          allow_for_await ? ("async function _() {\n" + src + "\n}\n") : src;
+      fast::ParseError local_err;
+      if (!fast::Parser::ParseScript(parse_src, fast::ParseOptions(),
+                                     &local_err)) {
+        *why = "parse failed: " + local_err.message;
+        return false;
+      }
+      const auto* fn = ctx.out->front()->As<fast::FunctionDeclaration>();
+      if (fn == nullptr || !fn->is_async || !fn->is_generator ||
+          fn->body == nullptr) {
+        *why = "first statement is not async function*";
+        return false;
+      }
+      bool has_direct_await = false;
+      std::set<std::string_view> lexical_names;
+      for (const fast::Statement* st : fn->body->body) {
+        if (const auto* es = st->As<fast::ExpressionStatement>()) {
+          if (es->expression != nullptr &&
+              es->expression->As<fast::AwaitExpression>() != nullptr) {
+            has_direct_await = true;
+          }
+        } else if (const auto* vd = st->As<fast::VariableDeclaration>()) {
+          for (const fast::VariableDeclarator* d : vd->declarations) {
+            if (d->init != nullptr &&
+                d->init->As<fast::AwaitExpression>() != nullptr) {
+              has_direct_await = true;
+            }
+            if (vd->declaration_kind != fast::VariableKind::kVar) {
+              if (const auto* id = d->target != nullptr
+                                       ? d->target->As<fast::Identifier>()
+                                       : nullptr) {
+                if (!lexical_names.insert(id->name).second) {
+                  *why = "duplicate lexical binding in async generator body";
+                  return false;
+                }
+              }
+            }
+          }
+        } else if (const auto* inner_fn = st->As<fast::FunctionDeclaration>()) {
+          if (inner_fn->name != nullptr &&
+              !lexical_names.insert(inner_fn->name->name).second) {
+            *why = "duplicate function binding in async generator body";
+            return false;
+          }
+        } else if (const auto* cls = st->As<fast::ClassDeclaration>()) {
+          if (cls->name != nullptr &&
+              !lexical_names.insert(cls->name->name).second) {
+            *why = "duplicate class binding in async generator body";
+            return false;
+          }
+        }
+      }
+      if (!has_direct_await) {
+        *why = "missing direct await in async generator body";
+        return false;
+      }
+      const bool needs_async =
+          fast::AnalyzeRequirements(tree->root()).needs_async;
+      if (!allow_for_await && needs_async) {
+        *why = "emitted outer async syntax in disallowed context";
+        return false;
+      }
+      bool outer_for_await = false;
+      for (size_t j = 1; j < ctx.out->size(); j++) {
+        if (has_for_await_stmt(has_for_await_stmt, (*ctx.out)[j])) {
+          outer_for_await = true;
+        }
+      }
+      saw_for_await |= outer_for_await;
+      if (!outer_for_await) {
+        if (src.find(".catch(() => {})") == std::string::npos) {
+          *why = "missing rejection handler on manual async step";
+          return false;
+        }
+        if (src.find(".next(") != std::string::npos) {
+          saw_next = true;
+        }
+      }
+    }
+    if (require_for_await && !saw_for_await) {
+      *why = "never emitted outer for-await in async context";
+      return false;
+    }
+    if (require_next && !saw_next) {
+      *why = "never emitted manual next() step";
+      return false;
+    }
+    return true;
+  };
+  std::string agen_err;
+  set_ok = TunableRegistry::Instance().Set(
+               "generators.GeneratorIterate.async_chance", 1.0, &terr) &&
+           TunableRegistry::Instance().Set(
+               "generators.GeneratorIterate.await_chance", 1.0, &terr);
+  bool agen_ok =
+      set_ok &&
+      check_async_gen(
+          30, [](GenContext&) {}, false, false, true, &agen_err) &&
+      check_async_gen(
+          40, [](GenContext& c) { c.syntax.in_async = true; }, true, true, true,
+          &agen_err) &&
+      check_async_gen(
+          20,
+          [](GenContext& c) {
+            c.syntax.in_async = true;
+            c.syntax.in_static_block = true;
+          },
+          false, false, false, &agen_err) &&
+      TunableRegistry::Instance().Set("codegen.declare.shared_name_chance", 1.0,
+                                      &terr) &&
+      check_async_gen(100, [](GenContext&) {}, false, false, false, &agen_err);
+  TunableRegistry::Instance().Reset();
+  checker->Check("GeneratorIterate: async_chance emits valid async generators",
+                 agen_ok, agen_ok ? "" : (!terr.empty() ? terr : agen_err));
+
   set_ok = TunableRegistry::Instance().Set(
                "generators.ClassDecl.super_class_chance", 1.0, &terr) &&
            TunableRegistry::Instance().Set(
@@ -2766,7 +3039,7 @@ void CheckBuiltinsAndWorkers(Checker* checker) {
   checker->Check("ClassDecl: extends WeakSet and TypedArrays", cls_ok,
                  cls_ok ? "" : "missing expected superclasses");
 
-  auto proxies = sample_gen("ProxyDecl", 80, [](GenContext& ctx) {
+  auto proxies = sample_gen("ProxyDecl", 160, [](GenContext& ctx) {
     ctx.tree()->root()->body.push_back(
         mk::Let(ctx.tree(), "h", mk::Object(ctx.tree(), {})));
     ctx.Declare("h", JsType::kObject);
@@ -2812,6 +3085,91 @@ void CheckBuiltinsAndWorkers(Checker* checker) {
       "WorkerSpawn: stateful function workers use SharedArrayBuffer and "
       "Atomics",
       worker_ok, worker_ok ? "" : "invalid WorkerSpawn output");
+
+  auto cworkers = sample_gen("ConcurrentWorker", 20, [](GenContext&) {});
+  auto strict_cworkers =
+      sample_gen("ConcurrentWorker", 40,
+                 [](GenContext& ctx) { ctx.syntax.strict = true; });
+  const bool no_nested_worker =
+      std::all_of(cworkers.begin(), cworkers.end(), [](const std::string& src) {
+        const size_t first = src.find("new Worker(");
+        return first != std::string::npos &&
+               src.find("new Worker(", first + 1) == std::string::npos;
+      });
+  const bool cworker_ok =
+      cworkers.size() == 20 && strict_cworkers.size() == 40 &&
+      no_nested_worker && any_has(cworkers, "SharedArrayBuffer") &&
+      any_has(cworkers, "Atomics") && any_has(cworkers, "postMessage(") &&
+      any_has(cworkers, "getMessage()") && any_has(cworkers, "finally") &&
+      any_has(cworkers, "terminate()");
+  checker->Check(
+      "ConcurrentWorker: emits concurrent shared-buffer workers without "
+      "nesting",
+      cworker_ok, cworker_ok ? "" : "invalid ConcurrentWorker output");
+
+  const BuiltinGlobal* math_global = env.Global("Math");
+  auto has_math = [&](std::string_view name) {
+    if (math_global == nullptr) return false;
+    return std::any_of(
+        math_global->static_methods.begin(), math_global->static_methods.end(),
+        [&](const BuiltinFunction& f) { return f.name == name; });
+  };
+  bool iter_reused_ta_on = false;
+  bool iter_reused_ta_off = false;
+  bool iter_picked_unknown = false;
+  std::string tun_err;
+  const bool set_off_ok = TunableRegistry::Instance().Set(
+      "codegen.argument.iterable_typed_array_chance", 0.0, &tun_err);
+  for (int i = 0; i < 40; i++) {
+    auto tree = std::make_unique<fast::Tree>();
+    tree->set_root(tree->New<fast::Program>());
+    Builder builder(tree.get(), &rng);
+    GenContext gctx(builder, *generators, env);
+    gctx.Declare("shared_ta", JsType::kTypedArray);
+    CodeGen gcg(gctx);
+    fast::Expression* expr = gcg.ArgumentFor(arg::Iterable(JsType::kNumber));
+    if (auto* id = expr->As<fast::Identifier>();
+        id != nullptr && id->name == "shared_ta") {
+      iter_reused_ta_off = true;
+    }
+  }
+  const bool set_on_ok = TunableRegistry::Instance().Set(
+      "codegen.argument.iterable_typed_array_chance", 1.0, &tun_err);
+  for (int i = 0; i < 40; i++) {
+    auto tree = std::make_unique<fast::Tree>();
+    tree->set_root(tree->New<fast::Program>());
+    Builder builder(tree.get(), &rng);
+    GenContext gctx(builder, *generators, env);
+    gctx.Declare("shared_ta", JsType::kTypedArray);
+    CodeGen gcg(gctx);
+    fast::Expression* expr = gcg.ArgumentFor(arg::Iterable(JsType::kNumber));
+    if (auto* id = expr->As<fast::Identifier>();
+        id != nullptr && id->name == "shared_ta") {
+      iter_reused_ta_on = true;
+    }
+  }
+  for (int i = 0; i < 40; i++) {
+    auto tree = std::make_unique<fast::Tree>();
+    tree->set_root(tree->New<fast::Program>());
+    Builder builder(tree.get(), &rng);
+    GenContext gctx(builder, *generators, env);
+    gctx.Declare("unk", JsType::kUnknown);
+    gctx.Declare("arr", JsType::kArray);
+    CodeGen gcg(gctx);
+    fast::Expression* expr = gcg.ArgumentFor(arg::Iterable(JsType::kNumber));
+    if (auto* id = expr->As<fast::Identifier>();
+        id != nullptr && id->name == "unk") {
+      iter_picked_unknown = true;
+    }
+  }
+  TunableRegistry::Instance().Reset();
+  checker->Check(
+      "Math and iterable arguments: models log10, tan, sumPrecise and "
+      "optional typed array reuse",
+      set_off_ok && set_on_ok && has_math("log10") && has_math("tan") &&
+          has_math("sumPrecise") && !iter_reused_ta_off && iter_reused_ta_on &&
+          !iter_picked_unknown,
+      tun_err);
 
   bool cg_neg_bigint = false, cg_var_b64 = false, cg_ta_overload = false;
   for (int i = 0; i < 60; i++) {
@@ -5160,6 +5518,474 @@ void CheckEs2025Closures(Checker* checker) {
       carried_ok,
       carried_ok ? "" : (ok ? "missing LoopCarriedValues feature" : err));
 
+  auto disc_ret = [&](std::string_view name, JsType expected) {
+    const BuiltinFunction* f = env.DiscoveredSignature(name, {}, false);
+    return f != nullptr && f->result == expected && f->params.size() == 1 &&
+           f->params[0].kind == ArgKind::kValue &&
+           f->params[0].type == JsType::kString &&
+           env.LookupGlobalCallReturnType(name) == expected;
+  };
+  const bool ext_sigs_ok =
+      disc_ret("createExternalizableString", JsType::kString) &&
+      disc_ret("createExternalizableTwoByteString", JsType::kString) &&
+      disc_ret("createUncachedExternalString", JsType::kString) &&
+      disc_ret("externalizeString", JsType::kNullish) &&
+      disc_ret("isOneByteString", JsType::kBoolean);
+  checker->Check(
+      "environment: externalize-string discovered signatures have exact types",
+      ext_sigs_ok, ext_sigs_ok ? "" : "wrong externalize-string signature");
+
+  const bool no_dead_string_natives = std::none_of(
+      env.natives().begin(), env.natives().end(), [](const NativeFunction& f) {
+        return f.name == "InternalizeString" || f.name == "FlattenString";
+      });
+  checker->Check(
+      "environment: natives omit disabled string intrinsics",
+      no_dead_string_natives,
+      no_dead_string_natives ? "" : "disabled string intrinsic still listed");
+
+  const bool has_heap_verify_native = std::any_of(
+      env.natives().begin(), env.natives().end(), [](const NativeFunction& f) {
+        return f.name == "HeapObjectVerify" && f.args == 1 &&
+               f.arg_type == JsType::kUnknown;
+      });
+  checker->Check("environment: natives list HeapObjectVerify",
+                 has_heap_verify_native,
+                 has_heap_verify_native ? "" : "missing HeapObjectVerify");
+
+  bool hov_emits = false;
+  bool hov_nonative_ok = true;
+  if (Generator* g = generators->Find("HeapObjectVerify")) {
+    for (uint64_t i = 0; i < 20; ++i) {
+      auto tree = std::make_unique<fast::Tree>();
+      tree->set_root(tree->New<fast::Program>());
+      Random rng(kSeed + 10750 + i);
+      Builder b(tree.get(), &rng, &env);
+      GenContext ctx(b, *generators, env);
+      ctx.max_depth = 0;
+      ctx.natives = true;
+      ctx.Declare("seed_val", JsType::kObject);
+      ctx.out = &tree->root()->body;
+      if (g->Generate(ctx, ctx.out)) {
+        const std::string src = fast::Print(tree->root());
+        if (src.find("%HeapObjectVerify(seed_val)") != std::string::npos) {
+          hov_emits = true;
+        }
+      }
+      auto tree2 = std::make_unique<fast::Tree>();
+      tree2->set_root(tree2->New<fast::Program>());
+      Random rng2(kSeed + 10770 + i);
+      Builder b2(tree2.get(), &rng2, &env);
+      GenContext ctx2(b2, *generators, env);
+      ctx2.max_depth = 0;
+      ctx2.natives = false;
+      ctx2.Declare("seed_val", JsType::kObject);
+      ctx2.out = &tree2->root()->body;
+      if (g->Generate(ctx2, ctx2.out) || !tree2->root()->body.empty()) {
+        hov_nonative_ok = false;
+      }
+    }
+  }
+  auto nc_out = sample("NativeCall", 300, 10790, &ok, &err);
+  const bool nc_has_hov = ok && any_has(nc_out, "%HeapObjectVerify(");
+  checker->Check(
+      "HeapObjectVerify: emits on visible values, skips when natives=false, "
+      "and NativeCall reaches it",
+      hov_emits && hov_nonative_ok && nc_has_hov,
+      (hov_emits && hov_nonative_ok && nc_has_hov)
+          ? ""
+          : (!hov_emits ? "missing %HeapObjectVerify(seed_val)"
+                        : (!hov_nonative_ok
+                               ? "emitted when ctx.natives is false"
+                               : "NativeCall did not emit %HeapObjectVerify")));
+
+  {
+    auto dbg_samples = sample("ScopedDebugger", 120, 10810, &ok, &err);
+    const bool dbg_ok =
+        ok && any_has(dbg_samples, "d8.debugger.enable()") &&
+        any_has(dbg_samples, "d8.debugger.disable()") &&
+        any_has(dbg_samples, "debugger;") && any_has(dbg_samples, "finally") &&
+        any_has(dbg_samples, "verifySourcePositions(") &&
+        any_has(dbg_samples, "%PrepareFunctionForOptimization(");
+    bool dbg_nonative_ok = true;
+    if (Generator* g = generators->Find("ScopedDebugger")) {
+      for (uint64_t i = 0; i < 30; ++i) {
+        auto tree = std::make_unique<fast::Tree>();
+        tree->set_root(tree->New<fast::Program>());
+        Random rng(kSeed + 10840 + i);
+        Builder b(tree.get(), &rng, &env);
+        GenContext ctx(b, *generators, env);
+        ctx.max_depth = 0;
+        ctx.natives = false;
+        ctx.out = &tree->root()->body;
+        if (g->Generate(ctx, ctx.out)) {
+          const std::string src = fast::Print(tree->root());
+          if (src.find('%') != std::string::npos) {
+            dbg_nonative_ok = false;
+          }
+        }
+      }
+    }
+    checker->Check(
+        "ScopedDebugger: emits guarded debugger lifecycle and respects "
+        "ctx.natives",
+        dbg_ok && dbg_nonative_ok,
+        (dbg_ok && dbg_nonative_ok)
+            ? ""
+            : (!dbg_ok ? (ok ? "missing ScopedDebugger feature" : err)
+                       : "emitted % intrinsic when ctx.natives is false"));
+
+    auto sample_realm = [&](int count, uint64_t seed_off) {
+      std::vector<std::string> res;
+      if (Generator* g = generators->Find("RealmEval")) {
+        for (int i = 0; i < count; ++i) {
+          auto tree = std::make_unique<fast::Tree>();
+          tree->set_root(tree->New<fast::Program>());
+          Random rng(kSeed + seed_off + static_cast<uint64_t>(i));
+          Builder b(tree.get(), &rng, &env);
+          GenContext ctx(b, *generators, env);
+          ctx.max_depth = 2;
+          ctx.out = &tree->root()->body;
+          if (g->Generate(ctx, ctx.out) && !ctx.out->empty()) {
+            const std::string src = fast::Print(tree->root());
+            std::string perr;
+            if (syntax && syntax->Accepts(src, &perr)) {
+              res.push_back(src);
+            }
+          }
+        }
+      }
+      return res;
+    };
+    TunableRegistry& treg = TunableRegistry::Instance();
+    treg.Set("generators.RealmEval.lifecycle_chance", 0.0, &err);
+    treg.Set("generators.RealmEval.shared_chance", 0.0, &err);
+    auto realm_off = sample_realm(40, 10860);
+    treg.Reset();
+    const bool realm_off_clean = !realm_off.empty() &&
+                                 !any_has(realm_off, "Realm.detachGlobal(") &&
+                                 !any_has(realm_off, "Realm.navigate(") &&
+                                 !any_has(realm_off, "Realm.dispose(") &&
+                                 !any_has(realm_off, "Realm.shared");
+    auto realm_def = sample_realm(80, 10870);
+    const bool realm_def_active =
+        !realm_def.empty() && any_has(realm_def, "Realm.shared") &&
+        (any_has(realm_def, "Realm.detachGlobal(") ||
+         any_has(realm_def, "Realm.navigate(") ||
+         any_has(realm_def, "Realm.navigateSameOrigin(") ||
+         any_has(realm_def, "Realm.dispose("));
+    treg.Set("generators.RealmEval.new_realm_chance", 1.0, &err);
+    treg.Set("generators.RealmEval.lifecycle_chance", 1.0, &err);
+    treg.Set("generators.RealmEval.shared_chance", 1.0, &err);
+    auto realm_life = sample_realm(120, 10880);
+    treg.Reset();
+    std::string missing_op;
+    for (std::string_view op :
+         {"Realm.detachGlobal(", "Realm.navigate(", "Realm.navigateSameOrigin(",
+          "Realm.dispose(", "Realm.global(", "Realm.shared",
+          "%FinalizeOptimization()"}) {
+      if (!any_has(realm_life, op)) {
+        missing_op = std::string(op);
+        break;
+      }
+    }
+    const bool realm_life_ok = !realm_life.empty() && missing_op.empty();
+    checker->Check(
+        "RealmEval: default enables lifecycle and zero tunables disable all "
+        "realm operations",
+        realm_off_clean && realm_def_active && realm_life_ok,
+        (realm_off_clean && realm_def_active && realm_life_ok)
+            ? ""
+            : (!realm_off_clean
+                   ? "zero-tuned RealmEval empty or emitted lifecycle op"
+                   : (!realm_def_active
+                          ? "default RealmEval omitted lifecycle or shared op"
+                          : "missing " + missing_op + " (count=" +
+                                std::to_string(realm_life.size()) + ")")));
+  }
+
+  auto sops = sample("StringOps", 120, 10700, &ok, &err);
+  const bool sops_ok = ok && any_has(sops, "%ConstructInternalizedString(") &&
+                       any_has(sops, "%ConstructThinString(") &&
+                       !any_has(sops, "%InternalizeString(") &&
+                       !any_has(sops, "%FlattenString(");
+  checker->Check(
+      "StringOps: emits fuzz-enabled string intrinsics", sops_ok,
+      sops_ok ? "" : (ok ? "missing or disabled StringOps intrinsic" : err));
+
+  bool native_types_ok = true;
+  for (const char* code : {
+           "const a = %ConstructConsString(\"x\", \"y\");",
+           "const a = %ConstructSlicedString(\"xyz\", 1);",
+           "const a = %ConstructInternalizedString(\"x\");",
+           "const a = %ConstructThinString(\"x\");",
+       }) {
+    fast::ParseError perr;
+    std::unique_ptr<fast::Tree> nt =
+        fast::Parser::ParseScript(code, fast::ParseOptions(), &perr);
+    if (nt == nullptr || nt->root()->body.empty()) {
+      native_types_ok = false;
+      break;
+    }
+    Random nrng(1);
+    Builder nb(nt.get(), &nrng, &env);
+    auto* decl = nt->root()->body[0]->As<fast::VariableDeclaration>();
+    if (decl == nullptr || decl->declarations.empty() ||
+        nb.GuessExpressionType(decl->declarations[0]->init) !=
+            JsType::kString) {
+      native_types_ok = false;
+      break;
+    }
+  }
+  checker->Check("builder: string construction intrinsics infer as string",
+                 native_types_ok,
+                 native_types_ok ? "" : "wrong inferred string native type");
+
+  auto sval = sample("SpecialValueDecl", 200, 10750, &ok, &err);
+  const bool sval_two_byte = ok && any_has(sval, "Long eno\xE2\x82\xACgh");
+  checker->Check(
+      "SpecialValueDecl: uses a two-byte character in the second long string",
+      sval_two_byte,
+      sval_two_byte ? "" : (ok ? "missing two-byte long string" : err));
+
+  auto srepr = sample("StringReprOps", 200, 10800, &ok, &err);
+  const bool srepr_ok =
+      ok && any_has(srepr, "%ConstructConsString(") &&
+      any_has(srepr, "%ConstructSlicedString(") &&
+      any_has(srepr, "createExternalizableString(") &&
+      any_has(srepr, "createExternalizableTwoByteString(") &&
+      any_has(srepr, "createUncachedExternalString(") &&
+      any_has(srepr, "externalizeString(") &&
+      any_has(srepr, "isOneByteString(") &&
+      any_has(srepr, "%ConstructInternalizedString(") &&
+      any_has(srepr, "%ConstructThinString(") &&
+      any_has(srepr, "Symbol.for(") && any_has(srepr, "new RegExp(") &&
+      any_has(srepr, "(0, eval)(") && any_has(srepr, "new Set(") &&
+      any_has(srepr, "new Map(") && any_has(srepr, "JSON.stringify(") &&
+      any_has(srepr, ".normalize(") && any_has(srepr, "??") &&
+      any_has(srepr, "let s1 = s0;");
+  checker->Check(
+      "StringReprOps: emits string representations, helpers, and consumers",
+      srepr_ok, srepr_ok ? "" : (ok ? "missing StringReprOps feature" : err));
+
+  auto scodec = sample("StringCodecSearch", 200, 10850, &ok, &err);
+  const bool scodec_ok =
+      ok && any_has(scodec, ".trim(") && any_has(scodec, ".trimStart(") &&
+      any_has(scodec, ".trimEnd(") && any_has(scodec, ".replaceAll(") &&
+      any_has(scodec, ".substring(") &&
+      any_has(scodec, "String.fromCharCode(") &&
+      any_has(scodec, "String.fromCodePoint(") &&
+      any_has(scodec, "externalizeString(") &&
+      any_has(scodec, "Uint8Array.fromBase64(") &&
+      any_has(scodec, ".setFromBase64(") && any_has(scodec, ".toBase64(") &&
+      any_has(scodec, "[Symbol.replace]") && any_has(scodec, "$<k>") &&
+      any_has(scodec, "/[");
+  checker->Check(
+      "StringCodecSearch: emits long search, sweeps, streaming Base64, and "
+      "two-byte RegExp literals and templates",
+      scodec_ok,
+      scodec_ok ? "" : (ok ? "missing StringCodecSearch feature" : err));
+
+  auto oview = sample("OptimizedViewOps", 240, 10890, &ok, &err);
+  const bool oview_ok = ok && any_has(oview, "new DataView(") &&
+                        any_has(oview, "get maxByteLength()") &&
+                        any_has(oview, "%OptimizeOsr()") &&
+                        any_has(oview, "%OptimizeFunctionOnNextCall(") &&
+                        any_has(oview, "DataView.prototype.") &&
+                        any_has(oview, ".match(") &&
+                        any_has(oview, "Array.isArray(") &&
+                        any_has(oview, "[Symbol.species]: function()") &&
+                        any_has(oview, ".from(") && any_has(oview, ".set(") &&
+                        any_has(oview, "Atomics.waitAsync(") &&
+                        any_has(oview, "new BigInt64Array(");
+  bool oview_nonative_ok = true;
+  if (Generator* g = generators->Find("OptimizedViewOps")) {
+    for (uint64_t i = 0; i < 40; ++i) {
+      auto tree = std::make_unique<fast::Tree>();
+      tree->set_root(tree->New<fast::Program>());
+      Random rng(kSeed + 10940 + i);
+      Builder b(tree.get(), &rng, &env);
+      GenContext ctx(b, *generators, env);
+      ctx.max_depth = 0;
+      ctx.natives = false;
+      ctx.out = &tree->root()->body;
+      if (g->Generate(ctx, ctx.out)) {
+        if (fast::Print(tree->root()).find('%') != std::string::npos) {
+          oview_nonative_ok = false;
+        }
+      }
+    }
+  }
+  checker->Check(
+      "OptimizedViewOps: emits DataView, builtin reductions, RAB/GSAB "
+      "species/subclass, waitAsync, and respects ctx.natives",
+      oview_ok && oview_nonative_ok,
+      (oview_ok && oview_nonative_ok)
+          ? ""
+          : (!oview_ok ? (ok ? "missing OptimizedViewOps feature" : err)
+                       : "emitted % intrinsic when ctx.natives is false"));
+
+  {
+    TunableRegistry& treg = TunableRegistry::Instance();
+    treg.Set("generators.GeneratorIterate.async_chance", 1.0, &err);
+    treg.Set("generators.GeneratorIterate.delegate_chance", 1.0, &err);
+    auto gi_del = sample("GeneratorIterate", 80, 10980, &ok, &err);
+    treg.Reset();
+    const bool gi_del_ok = ok && any_has(gi_del, "yield* ") &&
+                           any_has(gi_del, "Symbol.iterator") &&
+                           any_has(gi_del, "throw(");
+    checker->Check(
+        "GeneratorIterate: delegate_chance emits yield* sync iterables",
+        gi_del_ok,
+        gi_del_ok ? "" : (ok ? "missing yield* sync iterable" : err));
+
+    auto cpc = sample("CollectionProtoContext", 240, 11020, &ok, &err);
+    const bool cpc_ok =
+        ok && any_has(cpc, "Array.prototype[") &&
+        any_has(cpc, "Object.defineProperty(Array.prototype") &&
+        any_has(cpc, "delete Array.prototype[") && any_has(cpc, ".unshift(") &&
+        any_has(cpc, ".shift()") && any_has(cpc, ".splice(0, 1, 9)") &&
+        !any_has(cpc, ".shift(0") && !any_has(cpc, ".splice()") &&
+        any_has(cpc, ".getOrInsert(") && any_has(cpc, ".intersection(") &&
+        any_has(cpc, "new Promise(") && any_has(cpc, "%OptimizeOsr()") &&
+        any_has(cpc, "queueMicrotask(") &&
+        any_has(cpc, "createInterceptorObject(");
+    bool cpc_nonative_ok = true;
+    if (Generator* g = generators->Find("CollectionProtoContext")) {
+      for (uint64_t i = 0; i < 40; ++i) {
+        auto tree = std::make_unique<fast::Tree>();
+        tree->set_root(tree->New<fast::Program>());
+        Random rng(kSeed + 11080 + i);
+        Builder b(tree.get(), &rng, &env);
+        GenContext ctx(b, *generators, env);
+        ctx.max_depth = 0;
+        ctx.natives = false;
+        ctx.out = &tree->root()->body;
+        if (g->Generate(ctx, ctx.out)) {
+          if (fast::Print(tree->root()).find('%') != std::string::npos) {
+            cpc_nonative_ok = false;
+          }
+        }
+      }
+    }
+    checker->Check(
+        "CollectionProtoContext: emits holey unshift, Map SetLike, large "
+        "collections, Promise OSR, queueMicrotask, interceptors, and respects "
+        "ctx.natives",
+        cpc_ok && cpc_nonative_ok,
+        (cpc_ok && cpc_nonative_ok)
+            ? ""
+            : (!cpc_ok ? (ok ? "missing CollectionProtoContext feature" : err)
+                       : "emitted % intrinsic when ctx.natives is false"));
+
+    std::unique_ptr<MutatorSet> mset = MutatorSet::CreateDefault();
+    Mutator* wbm = mset->Find("WideBytecodeWrapper");
+    const bool wbm_default_pos = wbm != nullptr && mset->WeightOf(wbm) > 0.0;
+    checker->Check("WideBytecodeWrapper: defaults to positive weight",
+                   wbm_default_pos,
+                   wbm_default_pos ? "" : "missing or non-positive weight");
+    ProgramPtr fn_prog = ParseOrDie(
+        "function f(a, b) { let o = {x: a}; return o.x + b; }\nf(1, 2);\n",
+        "selftest");
+    bool wbm_valid = wbm != nullptr && v8_ok;
+    bool wbm_regs_w = false, wbm_regs_ew = false;
+    bool wbm_cp_w = false, wbm_cp_ew = false;
+    bool wbm_ctx_w = false;
+    std::string wbm_err;
+    if (wbm_valid) {
+      for (int i = 0; i < 60; ++i) {
+        Random rng(kSeed + 11200 + static_cast<uint64_t>(i));
+        std::string detail;
+        std::unique_ptr<fast::Tree> mutated =
+            ApplyMutation(*wbm, *fn_prog, nullptr, rng, env, *generators,
+                          /*rounds=*/1, &detail);
+        if (mutated == nullptr) {
+          wbm_valid = false;
+          wbm_err = "returned nullptr";
+          break;
+        }
+        const std::string src = fast::Print(mutated->root());
+        std::string perr;
+        if (!syntax->Accepts(src, &perr)) {
+          wbm_valid = false;
+          wbm_err = perr;
+          break;
+        }
+        if (detail == "wide-bytecode regs Wide") wbm_regs_w = true;
+        if (detail == "wide-bytecode regs ExtraWide") wbm_regs_ew = true;
+        if (detail == "wide-bytecode const-pool Wide") wbm_cp_w = true;
+        if (detail == "wide-bytecode const-pool ExtraWide") wbm_cp_ew = true;
+        if (detail == "wide-bytecode context-slots Wide" &&
+            src.find("if (__rl_g === null)") != std::string::npos) {
+          wbm_ctx_w = true;
+        }
+      }
+    }
+    const bool wbm_all = wbm_valid && wbm_regs_w && wbm_regs_ew && wbm_cp_w &&
+                         wbm_cp_ew && wbm_ctx_w;
+    checker->Check(
+        "WideBytecodeWrapper: emits valid Wide and ExtraWide wrappers across "
+        "register, constant-pool, and context-slot modes",
+        wbm_all,
+        wbm_all ? ""
+                : (wbm_valid ? "missing one or more padding modes" : wbm_err));
+  }
+
+  bool srepr_reuse_ok = false;
+  bool srepr_nonative_ok = true;
+  if (Generator* g = generators->Find("StringReprOps")) {
+    for (uint64_t i = 0; i < 40; ++i) {
+      auto tree = std::make_unique<fast::Tree>();
+      tree->set_root(tree->New<fast::Program>());
+      Random rng(kSeed + 10900 + i);
+      Builder b(tree.get(), &rng, &env);
+      GenContext ctx(b, *generators, env);
+      ctx.max_depth = 0;
+      ctx.natives = false;
+      ctx.Declare("seed_str", JsType::kString);
+      ctx.out = &tree->root()->body;
+      if (g->Generate(ctx, ctx.out)) {
+        std::string src = fast::Print(tree->root());
+        if (src.find("seed_str") != std::string::npos) {
+          srepr_reuse_ok = true;
+        }
+        if (src.find('%') != std::string::npos) {
+          srepr_nonative_ok = false;
+        }
+      }
+    }
+  }
+  checker->Check(
+      "StringReprOps: reuses visible strings and respects ctx.natives",
+      srepr_reuse_ok && srepr_nonative_ok,
+      (srepr_reuse_ok && srepr_nonative_ok)
+          ? ""
+          : (srepr_reuse_ok ? "emitted % intrinsic when ctx.natives is false"
+                            : "did not reuse visible string"));
+
+  {
+    const char* argv[] = {"redline", "fuzz", "--preset=runtime"};
+    Flags rflags = Flags::Parse(3, argv, 2);
+    FuzzConfig rcfg;
+    std::string rerr;
+    bool loaded = FuzzConfig::Load(rflags, &rcfg, &rerr, /*for_run=*/false);
+    reg.Reset();
+    std::unique_ptr<GeneratorSet> gset = GeneratorSet::CreateDefault();
+    std::unique_ptr<Selector<Generator>> gsel =
+        loaded ? SelectorRegistry<Generator>::Instance().Create(
+                     rcfg.selection.generators, &rerr)
+               : nullptr;
+    bool applied = gsel != nullptr && gset->SetSelector(std::move(gsel), &rerr);
+    Generator* g_ops = gset->Find("StringOps");
+    Generator* g_repr = gset->Find("StringReprOps");
+    const bool rt_ok = applied && g_ops != nullptr && g_repr != nullptr &&
+                       gset->WeightOf(g_ops) == 3.0 &&
+                       gset->WeightOf(g_repr) == 3.0;
+    checker->Check(
+        "presets: runtime sets StringOps and StringReprOps weights", rt_ok,
+        rt_ok ? "" : (rerr.empty() ? "wrong runtime weights" : rerr));
+  }
+
   auto iters = sample("IteratorChain", 220, 9700, &ok, &err);
   const bool iter_ok =
       ok && any_has(iters, ".chunks(") && any_has(iters, ".windows(") &&
@@ -5195,6 +6021,73 @@ void CheckEs2025Closures(Checker* checker) {
       "this.constructor",
       cdecl_ok, cdecl_ok ? "" : (ok ? "missing constructor idiom" : err));
 
+  auto serial = sample("SerializerRoundTrip", 120, 10900, &ok, &err);
+  const bool all_let_view =
+      !serial.empty() &&
+      std::all_of(serial.begin(), serial.end(), [](const std::string& src) {
+        return src.find("let u80 = new Uint8Array(buf0);") != std::string::npos;
+      });
+  const bool has_body = any_has(serial, "% (u80.length - 2)]");
+  const bool has_header = any_has(serial, "% u80.length]");
+  const bool has_overwrite =
+      any_has(serial, "u80.set(src0.subarray(0, u80.length - pos0), pos0)");
+  const bool has_insert =
+      any_has(serial, "u80.length + src0.length <= 4096") &&
+      any_has(serial, "new Uint8Array(u80.length + src0.length)") &&
+      any_has(serial, "buf0 = out0.buffer;") && any_has(serial, "u80 = out0;");
+  const bool has_truncate = any_has(serial, ".buffer.slice(0,");
+  std::string serial_err = err;
+  if (ok) {
+    if (!all_let_view)
+      serial_err = "missing mutable let u80 declaration";
+    else if (!has_body)
+      serial_err = "missing body-bounded edit";
+    else if (!has_header)
+      serial_err = "missing header-inclusive edit";
+    else if (!has_overwrite)
+      serial_err = "missing splice overwrite";
+    else if (!has_insert)
+      serial_err = "missing splice insert";
+    else if (!has_truncate)
+      serial_err = "missing buffer truncation";
+    else
+      serial_err.clear();
+  }
+  checker->Check(
+      "SerializerRoundTrip: emits bounded edits, header edits, splices and "
+      "truncation",
+      ok && all_let_view && has_body && has_header && has_overwrite &&
+          has_insert && has_truncate,
+      serial_err);
+
+  std::string st_err;
+  const bool set_splice = TunableRegistry::Instance().Set(
+      "generators.SerializerRoundTrip.splice_chance", 1.0, &st_err);
+  bool view_mutability_ok = false;
+  if (set_splice) {
+    if (Generator* sg = generators->Find("SerializerRoundTrip")) {
+      auto tree = std::make_unique<fast::Tree>();
+      tree->set_root(tree->New<fast::Program>());
+      Random srng(kSeed + 10900);
+      Builder sb(tree.get(), &srng, &env);
+      GenContext sctx(sb, *generators, env);
+      sctx.max_depth = 0;
+      sctx.out = &tree->root()->body;
+      if (sg->Generate(sctx, sctx.out)) {
+        const Variable* primary = sctx.FindVisible("u80");
+        const Variable* donor = sctx.FindVisible("u81");
+        view_mutability_ok = primary != nullptr && !primary->is_constant &&
+                             donor != nullptr && donor->is_constant;
+      }
+    }
+  }
+  TunableRegistry::Instance().Reset();
+  checker->Check(
+      "SerializerRoundTrip: declares primary view mutable and donor view const",
+      view_mutability_ok,
+      view_mutability_ok ? ""
+                         : (st_err.empty() ? "bad is_constant flag" : st_err));
+
   auto shared = sample("SharedCallee", 200, 10100, &ok, &err);
   const bool shared_ok =
       ok && any_has(shared, "const vs") && any_has(shared, "switch (k") &&
@@ -5226,6 +6119,410 @@ void CheckEs2025Closures(Checker* checker) {
   checker->Check("SharedCallee: emits no native call when natives=false",
                  shared_natives_ok,
                  shared_natives_ok ? "" : "found a native call");
+
+  auto preds = sample("ValuePredicates", 400, 10700, &ok, &err);
+  const bool preds_ok =
+      ok && any_has(preds, "Number.isNaN(") &&
+      any_has(preds, "Number.isFinite(") &&
+      any_has(preds, "Number.isInteger(") &&
+      any_has(preds, "Number.isSafeInteger(") &&
+      any_has(preds, "Number.parseInt(") && any_has(preds, "isNaN(") &&
+      any_has(preds, "isFinite(") && any_has(preds, "Object.is(") &&
+      any_has(preds, "Object.isFrozen(") && any_has(preds, "Array.isArray(") &&
+      any_has(preds, "Math.") && any_has(preds, "typeof ") &&
+      any_has(preds, "new Number(") &&
+      any_has(preds, "%PrepareFunctionForOptimization(") &&
+      any_has(preds, "%OptimizeFunctionOnNextCall(") &&
+      any_has(preds, "%OptimizeMaglevOnNextCall(") &&
+      any_has(preds, "for (let i");
+  checker->Check(
+      "ValuePredicates: emits built-in predicates, conversions, wrappers, "
+      "guards and optimization requests",
+      preds_ok, preds_ok ? "" : (ok ? "missing ValuePredicates feature" : err));
+  bool preds_natives_ok = generators->Find("ValuePredicates") != nullptr;
+  for (int i = 0; i < 100 && preds_natives_ok; ++i) {
+    auto tree = std::make_unique<fast::Tree>();
+    tree->set_root(tree->New<fast::Program>());
+    Random rng(kSeed + 10900 + static_cast<uint64_t>(i));
+    Builder b(tree.get(), &rng, &env);
+    GenContext ctx(b, *generators, env);
+    ctx.natives = false;
+    ctx.out = &tree->root()->body;
+    generators->Find("ValuePredicates")->Generate(ctx, ctx.out);
+    const std::string src = fast::Print(tree->root());
+    preds_natives_ok = src.find("%Prepare") == std::string::npos &&
+                       src.find("%Optimize") == std::string::npos;
+  }
+  checker->Check("ValuePredicates: emits no native call when natives=false",
+                 preds_natives_ok,
+                 preds_natives_ok ? "" : "found a native call");
+  // Dynamic scopes and shadowed built-in globals stay safe.
+  bool preds_shadow_ok = generators->Find("ValuePredicates") != nullptr;
+  {
+    auto tree = std::make_unique<fast::Tree>();
+    tree->set_root(tree->New<fast::Program>());
+    Random rng(kSeed + 11100);
+    Builder b(tree.get(), &rng, &env);
+    GenContext ctx(b, *generators, env);
+    ctx.in_dynamic = true;
+    ctx.out = &tree->root()->body;
+    preds_shadow_ok =
+        preds_shadow_ok &&
+        !generators->Find("ValuePredicates")->Generate(ctx, ctx.out) &&
+        ctx.out->empty();
+  }
+  std::string shadow_err;
+  TunableRegistry& preds_reg = TunableRegistry::Instance();
+  const Tunable* reuse_t =
+      preds_reg.Find("generators.ValuePredicates.reuse_visible_chance");
+  preds_shadow_ok = preds_shadow_ok && reuse_t != nullptr;
+  const double saved_reuse = reuse_t != nullptr ? (*reuse_t)() : 0.0;
+  if (preds_shadow_ok) {
+    preds_shadow_ok = preds_reg.Set(
+        "generators.ValuePredicates.reuse_visible_chance", 0.0, &shadow_err);
+  }
+  int preds_generated = 0;
+  for (int i = 0; i < 40 && preds_shadow_ok; ++i) {
+    auto tree = std::make_unique<fast::Tree>();
+    tree->set_root(tree->New<fast::Program>());
+    Random rng(kSeed + 11200 + static_cast<uint64_t>(i));
+    Builder b(tree.get(), &rng, &env);
+    GenContext ctx(b, *generators, env);
+    for (const char* name : {"NaN", "Infinity", "undefined", "Number", "Object",
+                             "Array", "Symbol", "isNaN"}) {
+      ctx.Declare(name, JsType::kUnknown);
+    }
+    ctx.out = &tree->root()->body;
+    if (generators->Find("ValuePredicates")->Generate(ctx, ctx.out)) {
+      ++preds_generated;
+      b.Invalidate();
+      const auto bad = b.Collect([](fast::Node* n) {
+        if (auto* id = n->As<fast::Identifier>()) {
+          return id->name == "NaN" || id->name == "Infinity" ||
+                 id->name == "undefined" || id->name == "Number" ||
+                 id->name == "Object" || id->name == "Array" ||
+                 id->name == "Symbol" || id->name == "isNaN";
+        }
+        if (auto* lit = n->As<fast::NumericLiteral>()) {
+          return !std::isfinite(lit->value);
+        }
+        return false;
+      });
+      if (!bad.empty()) {
+        preds_shadow_ok = false;
+        shadow_err = fast::Print(tree->root());
+      }
+    }
+  }
+  preds_shadow_ok = preds_shadow_ok && preds_generated > 0;
+  if (reuse_t != nullptr) {
+    std::string restore_err;
+    preds_reg.Set("generators.ValuePredicates.reuse_visible_chance",
+                  saved_reuse, &restore_err);
+  }
+  checker->Check(
+      "ValuePredicates: skips dynamic scopes and avoids shadowed globals",
+      preds_shadow_ok,
+      preds_shadow_ok
+          ? ""
+          : (shadow_err.empty() ? "emitted in dynamic scope" : shadow_err));
+  // `ValuePredicates` returns false when all bindings shadow built-in roots.
+  bool preds_all_shadow_ok = generators->Find("ValuePredicates") != nullptr;
+  {
+    auto tree = std::make_unique<fast::Tree>();
+    tree->set_root(tree->New<fast::Program>());
+    Random rng(kSeed + 11300);
+    Builder b(tree.get(), &rng, &env);
+    GenContext ctx(b, *generators, env);
+    for (const char* name :
+         {"Number", "isNaN", "isFinite", "parseInt", "parseFloat", "Boolean",
+          "String", "Array", "Object", "Math"}) {
+      ctx.Declare(name, JsType::kUnknown);
+    }
+    ctx.out = &tree->root()->body;
+    preds_all_shadow_ok =
+        preds_all_shadow_ok &&
+        !generators->Find("ValuePredicates")->Generate(ctx, ctx.out) &&
+        ctx.out->empty();
+  }
+  checker->Check(
+      "ValuePredicates: returns false when all built-in roots are shadowed",
+      preds_all_shadow_ok,
+      preds_all_shadow_ok ? "" : "emitted with all roots shadowed");
+  auto spf = sample("SharedPropertyFeedback", 200, 10500, &ok, &err);
+  const bool spf_ok = ok && any_has(spf, "function ld") &&
+                      any_has(spf, "const alt") && any_has(spf, "const vs") &&
+                      any_has(spf, "Object.create(null)") &&
+                      any_has(spf, "%PrepareFunctionForOptimization(") &&
+                      any_has(spf, "%OptimizeFunctionOnNextCall(") &&
+                      any_has(spf, "%OptimizeMaglevOnNextCall(");
+  checker->Check(
+      "SharedPropertyFeedback: emits shared access, contrasting receivers, and "
+      "optimization requests",
+      spf_ok,
+      spf_ok ? "" : (ok ? "missing SharedPropertyFeedback feature" : err));
+
+  auto ldv = sample("LoopDeoptValues", 200, 10800, &ok, &err);
+  const bool ldv_ok = ok && any_has(ldv, "for (let i") &&
+                      any_has(ldv, " && ") && any_has(ldv, " || ") &&
+                      any_has(ldv, " ?? ") && any_has(ldv, " << ") &&
+                      any_has(ldv, "%PrepareFunctionForOptimization(") &&
+                      any_has(ldv, "%OptimizeFunctionOnNextCall(");
+  checker->Check(
+      "LoopDeoptValues: emits counted loops, logical and shift ops, and "
+      "optimization requests",
+      ldv_ok, ldv_ok ? "" : (ok ? "missing LoopDeoptValues feature" : err));
+
+  bool new_gens_natives_ok =
+      generators->Find("SharedPropertyFeedback") != nullptr &&
+      generators->Find("LoopDeoptValues") != nullptr;
+  for (const char* name : {"SharedPropertyFeedback", "LoopDeoptValues"}) {
+    for (int i = 0; i < 80 && new_gens_natives_ok; ++i) {
+      auto tree = std::make_unique<fast::Tree>();
+      tree->set_root(tree->New<fast::Program>());
+      Random rng(kSeed + 11100 + static_cast<uint64_t>(i));
+      Builder b(tree.get(), &rng, &env);
+      GenContext ctx(b, *generators, env);
+      ctx.max_depth = 0;
+      ctx.natives = false;
+      ctx.out = &tree->root()->body;
+      generators->Find(name)->Generate(ctx, ctx.out);
+      const std::string src = fast::Print(tree->root());
+      new_gens_natives_ok = src.find("%Prepare") == std::string::npos &&
+                            src.find("%Optimize") == std::string::npos &&
+                            src.find("%Deoptimize") == std::string::npos &&
+                            src.find("%Turboshaft") == std::string::npos;
+    }
+  }
+  checker->Check(
+      "SharedPropertyFeedback and LoopDeoptValues: emit no native call when "
+      "natives=false",
+      new_gens_natives_ok, new_gens_natives_ok ? "" : "found a native call");
+
+  // Synthesized helper functions must not inherit outer method `super`.
+  bool method_ctx_ok = true;
+  for (const char* name : {"SharedPropertyFeedback", "LoopDeoptValues"}) {
+    for (int i = 0; i < 80 && method_ctx_ok; ++i) {
+      auto tree = std::make_unique<fast::Tree>();
+      tree->set_root(tree->New<fast::Program>());
+      Random rng(kSeed + 11250 + static_cast<uint64_t>(i));
+      Builder b(tree.get(), &rng, &env);
+      GenContext ctx(b, *generators, env);
+      ctx.syntax.in_method = true;
+      ctx.syntax.has_super_class = true;
+      ctx.max_depth = 3;
+      ctx.out = &tree->root()->body;
+      generators->Find(name)->Generate(ctx, ctx.out);
+      for (const fast::Statement* st : tree->root()->body) {
+        if (!st->Is<fast::FunctionDeclaration>()) {
+          continue;
+        }
+        const std::string src = fast::Print(st);
+        if (src.find("super.") != std::string::npos ||
+            src.find("super[") != std::string::npos ||
+            src.find("super(") != std::string::npos) {
+          method_ctx_ok = false;
+          break;
+        }
+      }
+    }
+  }
+  checker->Check(
+      "SharedPropertyFeedback and LoopDeoptValues: do not leak outer method "
+      "context into synthesized functions",
+      method_ctx_ok, method_ctx_ok ? "" : "found super in function");
+
+  auto ro = sample("ReturnOverride", 200, 11400, &ok, &err);
+  const bool ro_ok = ok && any_has(ro, "function mk") &&
+                     any_has(ro, "return class extends ") &&
+                     any_has(ro, ".prototype") && any_has(ro, "Symbol()");
+  checker->Check(
+      "ReturnOverride: emits factory classes, computed keys, and prototype "
+      "receivers",
+      ro_ok, ro_ok ? "" : (ok ? "missing ReturnOverride feature" : err));
+
+  auto check_no_natives = [&](std::string_view name, uint64_t offset) {
+    Generator* gen = generators->Find(name);
+    std::string tun_err;
+    // Disable special values and nested bodies because `MaybeSpecialValue`
+    // and unrelated sub-generators do not check `ctx.natives`.
+    bool clean = gen != nullptr &&
+                 reg.Set("codegen.value.special_chance", 0.0, &tun_err);
+    for (int i = 0; i < 60 && clean; ++i) {
+      auto tree = std::make_unique<fast::Tree>();
+      tree->set_root(tree->New<fast::Program>());
+      Random rng(kSeed + offset + static_cast<uint64_t>(i));
+      Builder b(tree.get(), &rng, &env);
+      GenContext ctx(b, *generators, env);
+      ctx.max_depth = 0;
+      ctx.natives = false;
+      ctx.out = &tree->root()->body;
+      gen->Generate(ctx, ctx.out);
+      fast::Walk(tree->root(), [&](fast::Node* n) {
+        if (n->Is<fast::NativeCallExpression>()) {
+          clean = false;
+        }
+        return clean;
+      });
+    }
+    reg.Reset();
+    return clean;
+  };
+  auto check_const_binding = [&](std::string_view name, uint64_t offset,
+                                 std::string_view prefix, bool* saw_const,
+                                 bool* saw_mut) {
+    Generator* gen = generators->Find(name);
+    bool ok_const = gen != nullptr;
+    for (int i = 0; i < 60 && ok_const; ++i) {
+      auto tree = std::make_unique<fast::Tree>();
+      tree->set_root(tree->New<fast::Program>());
+      Random rng(kSeed + offset + static_cast<uint64_t>(i));
+      Builder b(tree.get(), &rng, &env);
+      GenContext ctx(b, *generators, env);
+      ctx.max_depth = 1;
+      ctx.out = &tree->root()->body;
+      gen->Generate(ctx, ctx.out);
+      for (const fast::Statement* stmt : tree->root()->body) {
+        if (const auto* decl = stmt->As<fast::VariableDeclaration>()) {
+          for (const auto* d : decl->declarations) {
+            const auto* id = d->target->As<fast::Identifier>();
+            if (id != nullptr && id->name.starts_with(prefix)) {
+              const Variable* v = ctx.FindVisible(id->name);
+              const bool expect =
+                  decl->declaration_kind == fast::VariableKind::kConst;
+              ok_const = ok_const && v != nullptr && v->is_constant == expect;
+              if (expect) *saw_const = true;
+            }
+          }
+        } else if (const auto* fn = stmt->As<fast::FunctionDeclaration>()) {
+          if (fn->name != nullptr && fn->name->name.starts_with(prefix)) {
+            const Variable* v = ctx.FindVisible(fn->name->name);
+            ok_const = ok_const && v != nullptr && !v->is_constant;
+            *saw_mut = true;
+          }
+        }
+      }
+    }
+    return ok_const;
+  };
+
+  auto indirect = sample("IndirectCallDispatch", 200, 10900, &ok, &err);
+  const bool indirect_ok =
+      ok && any_has(indirect, "Function.prototype.") &&
+      any_has(indirect, "delete ") && any_has(indirect, "Reflect.apply(") &&
+      any_has(indirect, "%PrepareFunctionForOptimization(") &&
+      any_has(indirect, "%OptimizeFunctionOnNextCall(") &&
+      any_has(indirect, "%OptimizeMaglevOnNextCall(");
+  checker->Check(
+      "IndirectCallDispatch: emits reflective calls, cleanup and optimization",
+      indirect_ok, indirect_ok ? "" : (ok ? "missing feature" : err));
+  checker->Check(
+      "IndirectCallDispatch: emits no native call when natives=false",
+      check_no_natives("IndirectCallDispatch", 11200), "found a native call");
+  bool saw_t_const = false;
+  bool saw_t_mut = false;
+  checker->Check(
+      "IndirectCallDispatch: marks const target as constant in ctx.visible",
+      check_const_binding("IndirectCallDispatch", 11260, "t", &saw_t_const,
+                          &saw_t_mut) &&
+          saw_t_const,
+      "missing or mutable const target");
+
+  auto wrapped = sample("HigherOrderWrapper", 200, 11300, &ok, &err);
+  const bool wrapped_ok =
+      ok && any_has(wrapped, "try {") && any_has(wrapped, "finally {") &&
+      any_has(wrapped, "%PrepareFunctionForOptimization(") &&
+      any_has(wrapped, "%DisableEagerInlining(");
+  checker->Check(
+      "HigherOrderWrapper: emits wrappers and eager-inlining control",
+      wrapped_ok, wrapped_ok ? "" : (ok ? "missing feature" : err));
+  checker->Check("HigherOrderWrapper: emits no native call when natives=false",
+                 check_no_natives("HigherOrderWrapper", 11600),
+                 "found a native call");
+  bool saw_p_const = false;
+  bool saw_p_mut = false;
+  checker->Check(
+      "HigherOrderWrapper: marks arrow producers as constant in ctx.visible",
+      check_const_binding("HigherOrderWrapper", 11660, "p", &saw_p_const,
+                          &saw_p_mut) &&
+          saw_p_const && saw_p_mut,
+      "producer mutability mismatch");
+
+  auto async_flow = sample("AsyncControlFlow", 200, 11700, &ok, &err);
+  const bool async_ok =
+      ok && any_has(async_flow, "async function") &&
+      any_has(async_flow, "async function*") &&
+      any_has(async_flow, "for await") && any_has(async_flow, "await ") &&
+      any_has(async_flow, "try {") && any_has(async_flow, "else {");
+  checker->Check(
+      "AsyncControlFlow: emits async control flow and suspension points",
+      async_ok, async_ok ? "" : (ok ? "missing feature" : err));
+  checker->Check("AsyncControlFlow: emits no native call when natives=false",
+                 check_no_natives("AsyncControlFlow", 12000),
+                 "found a native call");
+
+  auto jit_def = sample("JitOptimize", 60, 12060, &ok, &err);
+  const bool jit_def_ok = ok && !jit_def.empty() &&
+                          !any_has(jit_def, "\"concurrent\"") &&
+                          !any_has(jit_def, "%FinalizeOptimization()");
+  checker->Check("JitOptimize: emits no concurrent optimization by default",
+                 jit_def_ok, jit_def_ok ? "" : "unexpected concurrent call");
+  const bool set_conc_ok =
+      reg.Set("generators.JitOptimize.concurrent_chance", 1.0, &err);
+  Generator* jit_gen = generators->Find("JitOptimize");
+  bool saw_conc = false;
+  bool called_after_finalize = set_conc_ok && jit_gen != nullptr;
+  for (int i = 0; i < 40 && called_after_finalize; ++i) {
+    auto tree = std::make_unique<fast::Tree>();
+    tree->set_root(tree->New<fast::Program>());
+    Random rng(kSeed + 12100 + static_cast<uint64_t>(i));
+    Builder b(tree.get(), &rng, &env);
+    GenContext ctx(b, *generators, env);
+    ctx.max_depth = 1;
+    ctx.out = &tree->root()->body;
+    if (!jit_gen->Generate(ctx, ctx.out)) {
+      continue;
+    }
+    saw_conc = true;
+    const std::string src = fast::Print(tree->root());
+    if (src.find("\"concurrent\"") == std::string::npos) {
+      called_after_finalize = false;
+      break;
+    }
+    bool saw_fin = false;
+    bool saw_call = false;
+    for (fast::Statement* stmt : tree->root()->body) {
+      const auto* es = stmt->As<fast::ExpressionStatement>();
+      const auto* nat = es != nullptr
+                            ? es->expression->As<fast::NativeCallExpression>()
+                            : nullptr;
+      if (!saw_fin) {
+        if (nat != nullptr && nat->name == "FinalizeOptimization") {
+          saw_fin = true;
+        }
+        continue;
+      }
+      if (nat != nullptr && nat->name == "DeoptimizeFunction") {
+        break;
+      }
+      fast::Walk(stmt, [&](fast::Node* n) {
+        if (n->Is<fast::CallExpression>()) {
+          saw_call = true;
+        }
+        return !saw_call;
+      });
+      if (saw_call) {
+        break;
+      }
+    }
+    called_after_finalize = saw_fin && saw_call;
+  }
+  const bool jit_conc_ok = saw_conc && called_after_finalize;
+  checker->Check(
+      "JitOptimize: calls target after %FinalizeOptimization when enabled",
+      jit_conc_ok,
+      jit_conc_ok ? "" : (ok ? "missing post-finalize call" : err));
+  reg.Reset();
 
   auto cfn = sample("ConstructorFunction", 80, 10100, &ok, &err);
   const bool cfn_ok = ok && any_has(cfn, "this?.constructor || Object");
@@ -7002,6 +8299,772 @@ void CheckWasmBytesLiteral(Checker* checker) {
   }
 }
 
+// Verifies the optional element-index key path of `DefineProperty`.
+void CheckDefinePropertyElementKey(Checker* checker) {
+  constexpr const char* kTunable =
+      "generators.DefineProperty.element_key_chance";
+  TunableRegistry& registry = TunableRegistry::Instance();
+  registry.Reset();
+  const Tunable* tunable = registry.Find(kTunable);
+  std::string err;
+  auto preset_value = [&](const std::string& name, double* out) {
+    std::string arg = "--preset=" + name;
+    const char* argv[] = {"redline", "fuzz", arg.c_str()};
+    Flags flags = Flags::Parse(3, argv, 2);
+    FuzzConfig cfg;
+    bool loaded = FuzzConfig::Load(flags, &cfg, &err, /*for_run=*/false);
+    if (loaded && tunable != nullptr) {
+      *out = (*tunable)();
+    }
+    registry.Reset();
+    return loaded && tunable != nullptr;
+  };
+  double v_runtime = -1.0;
+  double v_default = -1.0;
+  const bool presets_ok = tunable != nullptr && tunable->min() == 0.0 &&
+                          tunable->max() == 1.0 && (*tunable)() == 0.0 &&
+                          preset_value("runtime", &v_runtime) &&
+                          preset_value("default", &v_default) &&
+                          v_runtime == 0.33 && v_default == 0.0;
+  checker->Check(
+      "DefineProperty: element_key_chance defaults to 0 in [0, 1] and runtime "
+      "sets 0.33",
+      presets_ok,
+      presets_ok ? ""
+                 : StringPrintf("runtime=%g default=%g %s", v_runtime,
+                                v_default, err.c_str()));
+
+  std::unique_ptr<GeneratorSet> generators = GeneratorSet::CreateDefault();
+  Generator* gen = generators->Find("DefineProperty");
+  const Environment& env = Environment::Default();
+  err.clear();
+  std::shared_ptr<Program> seed =
+      Program::Parse("const o0 = {a: 1};\n", {}, &err);
+  std::string set_err;
+  bool set_ok = registry.Set(kTunable, 1.0, &set_err);
+  bool keys_ok = gen != nullptr && seed != nullptr && set_ok;
+  int checked = 0;
+  std::string detail = set_ok ? err : set_err;
+  for (uint64_t s = 1; s <= 40 && keys_ok; ++s) {
+    Random rng(s);
+    std::unique_ptr<fast::Tree> tree = seed->CopyTree();
+    Builder b(tree.get(), &rng, &env);
+    Builder::Slot slot{&tree->root()->body, tree->root()->body.size(),
+                       tree->root()};
+    GenContext ctx = MakeGenContext(b, slot, *generators, env);
+    std::vector<fast::Statement*> out;
+    ctx.out = &out;
+    if (!gen->Generate(ctx, &out) || out.size() != 1) {
+      keys_ok = false;
+      detail = "DefineProperty did not emit one statement";
+      break;
+    }
+    auto* expr_stmt = out[0]->As<fast::ExpressionStatement>();
+    auto* call = expr_stmt != nullptr
+                     ? expr_stmt->expression->As<fast::CallExpression>()
+                     : nullptr;
+    auto* num = (call != nullptr && call->arguments.size() == 3)
+                    ? call->arguments[1]->As<fast::NumericLiteral>()
+                    : nullptr;
+    if (num == nullptr || !std::isfinite(num->value) ||
+        std::trunc(num->value) != num->value) {
+      keys_ok = false;
+      detail = fast::Print(out[0]);
+      break;
+    }
+    checked++;
+  }
+  registry.Reset();
+  checker->Check(
+      "DefineProperty: element_key_chance=1 emits integer keys without number "
+      "or unknown bindings",
+      keys_ok && checked == 40,
+      keys_ok ? StringPrintf("%d calls checked", checked) : detail);
+}
+void CheckSandboxComponents(Checker* checker) {
+  TunableRegistry::Instance().Reset();
+  const Environment& env = Environment::Default();
+  std::unique_ptr<GeneratorSet> generators = GeneratorSet::CreateDefault();
+  std::unique_ptr<MutatorSet> mutators = MutatorSet::CreateDefault();
+  Generator* gen = generators->Find("SandboxCorrupt");
+  Mutator* mut = mutators->Find("SandboxMutate");
+  checker->Check(
+      "sandbox: default weights of SandboxCorrupt and SandboxMutate "
+      "are 0",
+      gen != nullptr && mut != nullptr && gen->weight() == 0.0 &&
+          mut->weight() == 0.0,
+      "");
+  if (gen == nullptr || mut == nullptr) {
+    return;
+  }
+
+  std::string v8_err;
+  const bool v8_ok = InitializeV8(FuzzConfig().v8_flags, &v8_err);
+  std::unique_ptr<SyntaxChecker> syntax =
+      v8_ok ? std::make_unique<SyntaxChecker>() : nullptr;
+
+  std::string perr;
+  auto prim_prog =
+      Program::Parse("let x = 1; let s = 'a'; let b = true;", Lineage{}, &perr);
+  bool prim_noop = v8_ok && prim_prog != nullptr;
+  for (int i = 0; i < 50 && prim_noop; i++) {
+    Random rng(kSeed + 9100 + static_cast<uint64_t>(i));
+    if (ApplyMutation(*mut, *prim_prog, nullptr, rng, env, *generators, 1,
+                      nullptr) != nullptr) {
+      prim_noop = false;
+    }
+  }
+  checker->Check(
+      "sandbox: SandboxMutate is a no-op with only primitive "
+      "variables",
+      prim_noop, v8_ok ? perr : v8_err);
+
+  auto obj_prog =
+      Program::Parse("const obj = {a: 1}; obj.a;", Lineage{}, &perr);
+  bool obj_ok = v8_ok && obj_prog != nullptr;
+  int produced = 0;
+  bool saw_u8 = false;
+  bool saw_u16 = false;
+  bool saw_u32 = false;
+  bool saw_fn = false;
+  bool saw_copy = false;
+  bool saw_type = false;
+  std::string detail;
+  for (int i = 0; i < 200 && obj_ok; i++) {
+    Random rng(kSeed + 9200 + static_cast<uint64_t>(i));
+    std::unique_ptr<fast::Tree> mutated = ApplyMutation(
+        *mut, *obj_prog, nullptr, rng, env, *generators, 1, nullptr);
+    if (mutated == nullptr) {
+      obj_ok = false;
+      detail = "unexpected no-op";
+      break;
+    }
+    const std::string src = fast::Print(mutated->root());
+    if (src.find("Sandbox") == std::string::npos ||
+        !syntax->Accepts(src, &perr)) {
+      obj_ok = false;
+      detail = perr.empty() ? "missing Sandbox call" : perr;
+      break;
+    }
+    produced++;
+    saw_u8 = saw_u8 || src.find("setUint8") != std::string::npos;
+    saw_u16 = saw_u16 || src.find("setUint16") != std::string::npos;
+    saw_u32 = saw_u32 || src.find("setUint32") != std::string::npos;
+    saw_fn =
+        saw_fn || src.find("setFunctionCodeToBuiltin") != std::string::npos;
+    saw_copy = saw_copy || src.find("copyWithin") != std::string::npos;
+    saw_type = saw_type ||
+               src.find("getInstanceTypeIdOfObjectAt") != std::string::npos;
+  }
+  checker->Check(
+      "sandbox: SandboxMutate emits valid code covering all widths and paths",
+      obj_ok && saw_u8 && saw_u16 && saw_u32 && saw_fn && saw_copy && saw_type,
+      obj_ok ? StringPrintf("%d produced, u8=%d u16=%d u32=%d fn=%d copy=%d "
+                            "type=%d",
+                            produced, saw_u8, saw_u16, saw_u32, saw_fn,
+                            saw_copy, saw_type)
+             : detail);
+
+  std::string terr;
+  const bool zero_set =
+      TunableRegistry::Instance().Set(
+          "generators.SandboxCorrupt.bitflip_weight", 0.0, &terr) &&
+      TunableRegistry::Instance().Set(
+          "generators.SandboxCorrupt.increment_weight", 0.0, &terr) &&
+      TunableRegistry::Instance().Set(
+          "generators.SandboxCorrupt.replace_weight", 0.0, &terr) &&
+      TunableRegistry::Instance().Set(
+          "generators.SandboxCorrupt.function_code_weight", 0.0, &terr);
+  bool zero_empty = zero_set;
+  if (zero_empty) {
+    auto empty_prog = Program::Parse("", Lineage{}, &perr);
+    zero_empty = empty_prog != nullptr;
+    if (zero_empty) {
+      std::unique_ptr<fast::Tree> tree = empty_prog->CopyTree();
+      Random rng(kSeed + 9300);
+      Builder builder(tree.get(), &rng, &env);
+      GenContext gctx = MakeGenContext(builder, builder.RandomInsertionSlot(),
+                                       *generators, env);
+      std::vector<fast::Statement*> stmts;
+      zero_empty = !gen->Generate(gctx, &stmts) && stmts.empty();
+    }
+  }
+  TunableRegistry::Instance().Reset();
+  checker->Check("sandbox: SandboxCorrupt emits nothing when all weights are 0",
+                 zero_empty, terr);
+
+  bool empty_ok = v8_ok;
+  std::string empty_err;
+  auto empty_seed = Program::Parse("", Lineage{}, &perr);
+  empty_ok = empty_ok && empty_seed != nullptr;
+  for (int i = 0; i < 40 && empty_ok; i++) {
+    std::unique_ptr<fast::Tree> tree = empty_seed->CopyTree();
+    Random rng(kSeed + 9400 + static_cast<uint64_t>(i));
+    Builder builder(tree.get(), &rng, &env);
+    const Builder::Slot slot = builder.RandomInsertionSlot();
+    GenContext gctx = MakeGenContext(builder, slot, *generators, env);
+    std::vector<fast::Statement*> stmts;
+    if (!gen->Generate(gctx, &stmts) || stmts.empty()) {
+      empty_ok = false;
+      empty_err = "no output on empty program";
+      break;
+    }
+    builder.InsertAll(slot, stmts);
+    const std::string src = fast::Print(tree->root());
+    if (src.find("Sandbox") == std::string::npos ||
+        !syntax->Accepts(src, &perr)) {
+      empty_ok = false;
+      empty_err = perr.empty() ? "missing Sandbox call" : perr;
+      break;
+    }
+  }
+  checker->Check("sandbox: SandboxCorrupt emits valid code on an empty program",
+                 empty_ok, empty_err);
+
+  bool args_ok = v8_ok;
+  std::string args_err;
+  for (const char* code : {
+           "(function() { void arguments; return class { static {} }; });",
+           "(function() { void arguments; return class { f = () => {}; }; });",
+           "(function() { void arguments; return class { static { () => {}; }; "
+           "}; });",
+       }) {
+    auto p = Program::Parse(code, Lineage{}, &perr);
+    if (p == nullptr) {
+      args_ok = false;
+      args_err = perr;
+      break;
+    }
+    for (int i = 0; i < 100 && args_ok; i++) {
+      Random rng(kSeed + 9500 + static_cast<uint64_t>(i));
+      std::unique_ptr<fast::Tree> mutated =
+          ApplyMutation(*mut, *p, nullptr, rng, env, *generators, 1, nullptr);
+      if (mutated == nullptr) continue;
+      const std::string src = fast::Print(mutated->root());
+      if (!syntax->Accepts(src, &perr)) {
+        args_ok = false;
+        args_err = perr;
+        break;
+      }
+    }
+    // Verify `SandboxCorrupt` avoids `arguments` inside restricted slots.
+    bool checked_restricted = false;
+    for (int i = 0; i < 20 && args_ok; i++) {
+      std::unique_ptr<fast::Tree> copy = p->CopyTree();
+      Random crng(kSeed + 9700 + static_cast<uint64_t>(i));
+      Builder cb(copy.get(), &crng, &env);
+      for (const Builder::Slot& cs : cb.InsertionSlots()) {
+        if (cb.ContextAtSlot(cs).has_arguments) continue;
+        bool has_args_binding = false;
+        for (const Variable& v : cb.VisibleAtSlot(cs)) {
+          if (v.name == "arguments") {
+            has_args_binding = true;
+            break;
+          }
+        }
+        if (!has_args_binding) continue;
+        GenContext gctx = MakeGenContext(cb, cs, *generators, env);
+        std::vector<fast::Statement*> stmts;
+        if (!gen->Generate(gctx, &stmts) || stmts.empty()) {
+          args_ok = false;
+          args_err = "no output in restricted slot";
+          break;
+        }
+        cb.InsertAll(cs, stmts);
+        const std::string src = fast::Print(copy->root());
+        if (!syntax->Accepts(src, &perr)) {
+          args_ok = false;
+          args_err = perr;
+          break;
+        }
+        checked_restricted = true;
+        break;
+      }
+    }
+    if (args_ok && !checked_restricted) {
+      args_ok = false;
+      args_err = "no restricted slot with arguments binding found";
+    }
+  }
+  checker->Check(
+      "sandbox: skips arguments in static blocks and field-initializer arrows",
+      args_ok, args_err);
+}
+
+// Checks coercion hooks in `RegExpPaths` and string `Imitation`.
+void CheckRegExpPathsCoercion(Checker* checker) {
+  TunableRegistry& reg = TunableRegistry::Instance();
+  reg.Reset();
+  const Environment& env = Environment::Default();
+  std::string v8_err;
+  if (!InitializeV8(FuzzConfig().v8_flags, &v8_err)) {
+    checker->Check("RegExpPaths: initialize V8 syntax checker", false, v8_err);
+    return;
+  }
+  SyntaxChecker syntax;
+  std::unique_ptr<GeneratorSet> generators = GeneratorSet::CreateDefault();
+  Generator* re_gen = generators->Find("RegExpPaths");
+  Generator* im_gen = generators->Find("Imitation");
+
+  auto generate_at_end = [&](Generator* gen, const char* source, uint64_t seed,
+                             std::unique_ptr<fast::Tree>* out_tree,
+                             std::string* err) -> bool {
+    if (gen == nullptr) {
+      *err = "missing generator";
+      return false;
+    }
+    ProgramPtr prog = Program::Parse(source, Lineage{}, err);
+    if (prog == nullptr) return false;
+    std::unique_ptr<fast::Tree> tree = prog->CopyTree();
+    Random rng(seed);
+    Builder builder(tree.get(), &rng, &env);
+    fast::Program* root = tree->root();
+    Builder::Slot slot{&root->body, root->body.size(), root};
+    GenContext ctx = MakeGenContext(builder, slot, *generators, env);
+    std::vector<fast::Statement*> stmts;
+    ctx.out = &stmts;
+    if (!gen->Generate(ctx, &stmts) || stmts.empty()) {
+      *err = "generator produced no statements";
+      return false;
+    }
+    builder.InsertAll(slot, stmts);
+    const std::string js = fast::Print(root);
+    if (!syntax.Accepts(js, err)) return false;
+    *out_tree = std::move(tree);
+    return true;
+  };
+
+  auto hook_name = [](fast::Expression* expr,
+                      bool* updates_re_last_index) -> std::string_view {
+    auto* obj = expr->As<fast::ObjectExpression>();
+    if (obj == nullptr || obj->properties.size() != 1) return {};
+    auto* prop = obj->properties[0]->As<fast::Property>();
+    if (prop == nullptr || !prop->method) return {};
+    if (updates_re_last_index != nullptr && prop->value != nullptr) {
+      fast::Walk(prop->value, [&](fast::Node* n) -> bool {
+        auto* assign = n->As<fast::AssignmentExpression>();
+        if (assign == nullptr) return true;
+        auto* mem = assign->left->As<fast::MemberExpression>();
+        if (mem == nullptr || mem->computed) return true;
+        auto* base = mem->object->As<fast::Identifier>();
+        auto* key = mem->property->As<fast::Identifier>();
+        if (base != nullptr && base->name == "re0" && key != nullptr &&
+            key->name == "lastIndex") {
+          *updates_re_last_index = true;
+          return false;
+        }
+        return true;
+      });
+    }
+    if (!prop->computed) {
+      auto* id = prop->key->As<fast::Identifier>();
+      return id != nullptr ? id->name : std::string_view{};
+    }
+    auto* mem = prop->key->As<fast::MemberExpression>();
+    if (mem == nullptr || mem->computed) return {};
+    auto* base = mem->object->As<fast::Identifier>();
+    auto* key = mem->property->As<fast::Identifier>();
+    if (base != nullptr && base->name == "Symbol" && key != nullptr &&
+        key->name == "toPrimitive") {
+      return "Symbol.toPrimitive";
+    }
+    return {};
+  };
+
+  // Extracts the regexp method call on `re0` from `RegExpPaths` `f0`.
+  auto find_re_call =
+      [](fast::Program* root,
+         std::string_view* method_out) -> fast::CallExpression* {
+    if (root->body.empty()) return nullptr;
+    auto* fn = root->body[0]->As<fast::FunctionDeclaration>();
+    if (fn == nullptr || fn->body == nullptr || fn->body->body.size() < 5) {
+      return nullptr;
+    }
+    auto* try_stmt = fn->body->body[4]->As<fast::TryStatement>();
+    if (try_stmt == nullptr || try_stmt->block == nullptr ||
+        try_stmt->block->body.empty()) {
+      return nullptr;
+    }
+    auto* es = try_stmt->block->body[0]->As<fast::ExpressionStatement>();
+    auto* assign = es != nullptr
+                       ? es->expression->As<fast::AssignmentExpression>()
+                       : nullptr;
+    if (assign == nullptr) return nullptr;
+    fast::Expression* rhs = assign->right;
+    if (auto* arr = rhs->As<fast::ArrayExpression>();
+        arr != nullptr && arr->elements.size() == 1) {
+      if (auto* sp = arr->elements[0]->As<fast::SpreadElement>()) {
+        rhs = sp->argument;
+      }
+    }
+    auto* call = rhs->As<fast::CallExpression>();
+    auto* callee =
+        call != nullptr ? call->callee->As<fast::MemberExpression>() : nullptr;
+    auto* recv =
+        callee != nullptr ? callee->object->As<fast::Identifier>() : nullptr;
+    if (recv == nullptr || recv->name != "re0") return nullptr;
+    if (!callee->computed) {
+      auto* id = callee->property->As<fast::Identifier>();
+      if (id == nullptr) return nullptr;
+      *method_out = id->name;
+      return call;
+    }
+    auto* sym = callee->property->As<fast::MemberExpression>();
+    auto* base = sym != nullptr ? sym->object->As<fast::Identifier>() : nullptr;
+    auto* key =
+        sym != nullptr ? sym->property->As<fast::Identifier>() : nullptr;
+    if (base == nullptr || base->name != "Symbol" || key == nullptr) {
+      return nullptr;
+    }
+    *method_out = key->name;
+    return call;
+  };
+
+  std::string err;
+  bool ok = reg.Set("generators.RegExpPaths.coercion_chance", 1.0, &err) &&
+            reg.Set("generators.RegExpPaths.hook_update_last_index_chance", 1.0,
+                    &err) &&
+            reg.Set("generators.RegExpPaths.to_primitive_chance", 0.3, &err);
+  bool subj_to_string = false;
+  bool subj_to_prim = false;
+  bool repl_hook = false;
+  bool split_value_of = false;
+  bool hook_updates_li = false;
+  for (uint64_t i = 0; ok && i < 120; ++i) {
+    std::unique_ptr<fast::Tree> tree;
+    if (!generate_at_end(re_gen, "", kSeed + 7100 + i, &tree, &err)) {
+      ok = false;
+      break;
+    }
+    std::string_view method;
+    fast::CallExpression* call = find_re_call(tree->root(), &method);
+    if (call == nullptr || call->arguments.empty()) {
+      ok = false;
+      err = "missing regexp method call in RegExpPaths";
+      break;
+    }
+    const std::string_view s_hook =
+        hook_name(call->arguments[0], &hook_updates_li);
+    subj_to_string = subj_to_string || s_hook == "toString";
+    subj_to_prim = subj_to_prim || s_hook == "Symbol.toPrimitive";
+    if (method == "replace" && call->arguments.size() == 2) {
+      const std::string_view r_hook =
+          hook_name(call->arguments[1], &hook_updates_li);
+      repl_hook =
+          repl_hook || r_hook == "toString" || r_hook == "Symbol.toPrimitive";
+    }
+    if (method == "split" && call->arguments.size() == 2) {
+      const std::string_view l_hook =
+          hook_name(call->arguments[1], &hook_updates_li);
+      split_value_of = split_value_of || l_hook == "valueOf";
+    }
+  }
+  const bool re_ok = ok && subj_to_string && subj_to_prim && repl_hook &&
+                     split_value_of && hook_updates_li;
+  checker->Check(
+      "RegExpPaths: coercion hooks cover subject, replace, split, and "
+      "lastIndex",
+      re_ok,
+      re_ok ? "120 samples checked"
+            : (ok ? "missing expected coercion hook on call arguments" : err));
+
+  reg.Reset();
+  bool off_ok = reg.Set("generators.RegExpPaths.coercion_chance", 0.0, &err);
+  for (uint64_t i = 0; off_ok && i < 60; ++i) {
+    std::unique_ptr<fast::Tree> tree;
+    if (!generate_at_end(re_gen, "", kSeed + 7150 + i, &tree, &err)) {
+      off_ok = false;
+      break;
+    }
+    std::string_view method;
+    fast::CallExpression* call = find_re_call(tree->root(), &method);
+    if (call == nullptr) {
+      off_ok = false;
+      err = "missing regexp method call when coercion_chance is 0";
+      break;
+    }
+    for (fast::Expression* arg : call->arguments) {
+      if (arg->Is<fast::ObjectExpression>()) {
+        off_ok = false;
+        err = "unexpected object argument when coercion_chance is 0";
+        break;
+      }
+    }
+  }
+  checker->Check("RegExpPaths: coercion_chance=0 emits no coercion object",
+                 off_ok, off_ok ? "60 samples checked" : err);
+
+  reg.Reset();
+  bool im_ok = reg.Set("generators.Imitation.to_primitive_chance", 0.0, &err);
+  auto check_imitation = [&](const char* source, uint64_t base_seed,
+                             std::string_view expected) -> bool {
+    for (uint64_t i = 0; i < 20; ++i) {
+      std::unique_ptr<fast::Tree> tree;
+      if (!generate_at_end(im_gen, source, base_seed + i, &tree, &err)) {
+        return false;
+      }
+      if (tree->root()->body.size() < 2) {
+        err = "missing Imitation declaration";
+        return false;
+      }
+      auto* decl = tree->root()->body[1]->As<fast::VariableDeclaration>();
+      fast::Expression* init = (decl != nullptr && !decl->declarations.empty())
+                                   ? decl->declarations[0]->init
+                                   : nullptr;
+      if (init == nullptr || hook_name(init, nullptr) != expected) {
+        err = "unexpected Imitation hook method";
+        return false;
+      }
+    }
+    return true;
+  };
+  im_ok = im_ok &&
+          check_imitation("const s0 = \"a\";\n", kSeed + 7200, "toString") &&
+          check_imitation("const n0 = 1;\n", kSeed + 7300, "valueOf");
+  reg.Reset();
+  checker->Check("Imitation: string uses toString and number uses valueOf",
+                 im_ok, im_ok ? "40 samples checked" : err);
+}
+void CheckKeyedIc(Checker* checker) {
+  const Environment& env = Environment::Default();
+  std::string v8_err;
+  const bool v8_ok = InitializeV8(FuzzConfig().v8_flags, &v8_err);
+  std::unique_ptr<SyntaxChecker> syntax =
+      v8_ok ? std::make_unique<SyntaxChecker>() : nullptr;
+  TunableRegistry& reg = TunableRegistry::Instance();
+  reg.Reset();
+
+  std::unique_ptr<GeneratorSet> generators = GeneratorSet::CreateDefault();
+  Generator* gen = generators->Find("KeyedIc");
+  bool gen_ok = gen != nullptr && v8_ok;
+  std::string err = v8_ok ? "" : v8_err;
+  bool saw_load = false;
+  bool saw_store = false;
+  bool saw_has = false;
+  bool saw_proxy = false;
+  bool saw_define = false;
+  bool saw_literal_accessor = false;
+  bool saw_proto = false;
+  bool saw_wrapper = false;
+  bool saw_reentry = false;
+  bool saw_native = false;
+  Random rng(kSeed + 4207);
+
+  for (int i = 0; i < 200 && gen_ok; ++i) {
+    auto tree = std::make_unique<fast::Tree>();
+    tree->set_root(tree->New<fast::Program>());
+    Builder b(tree.get(), &rng, &env);
+    Builder::Slot slot{&tree->root()->body, 0, tree->root()};
+    GenContext ctx = MakeGenContext(b, slot, *generators, env);
+    std::vector<fast::Statement*> out;
+    ctx.out = &out;
+    if (!gen->Generate(ctx, &out) || out.empty()) {
+      gen_ok = false;
+      err = "KeyedIc emitted no statements";
+      break;
+    }
+    b.InsertAll(slot, out);
+    const std::string src = fast::Print(tree->root());
+    if (!syntax->Accepts(src, &err)) {
+      gen_ok = false;
+      break;
+    }
+    saw_load |= src.find("return o0[k0]") != std::string::npos;
+    saw_store |= src.find("o0[k0] = v0") != std::string::npos;
+    saw_has |= src.find("k0 in o0") != std::string::npos;
+    saw_proxy |= src.find("new Proxy(") != std::string::npos;
+    saw_define |= src.find("Object.defineProperty(") != std::string::npos;
+    saw_literal_accessor |= src.find("kh0 = {get ") != std::string::npos ||
+                            src.find("kh0 = {set ") != std::string::npos;
+    saw_proto |= src.find("Object.create(kp") != std::string::npos;
+    saw_wrapper |= src.find("function kw0(") != std::string::npos;
+    saw_reentry |= src.find("++kd0") != std::string::npos;
+    saw_native |=
+        src.find("%PrepareFunctionForOptimization(") != std::string::npos;
+  }
+  if (gen_ok && !(saw_load && saw_store && saw_has && saw_proxy && saw_define &&
+                  saw_literal_accessor && saw_proto && saw_wrapper &&
+                  saw_reentry && saw_native)) {
+    gen_ok = false;
+    err = StringPrintf(
+        "missing shape: load=%d store=%d has=%d proxy=%d define=%d lit=%d "
+        "proto=%d wrap=%d reentry=%d native=%d",
+        saw_load, saw_store, saw_has, saw_proxy, saw_define,
+        saw_literal_accessor, saw_proto, saw_wrapper, saw_reentry, saw_native);
+  }
+  checker->Check("KeyedIc: generates valid keyed IC shapes", gen_ok, err);
+
+  // Verify that `ctx.natives = false` suppresses native calls from
+  // `KeyedIc`. Disable extra hook bodies to isolate `KeyedIc` itself.
+  err.clear();
+  bool no_natives_ok =
+      gen != nullptr && v8_ok &&
+      reg.Set("generators.KeyedIc.prepare_chance", 1.0, &err) &&
+      reg.Set("generators.KeyedIc.optimize_chance", 1.0, &err) &&
+      reg.Set("generators.KeyedIc.trap_body_chance", 0.0, &err);
+  for (int i = 0; i < 100 && no_natives_ok; ++i) {
+    auto tree = std::make_unique<fast::Tree>();
+    tree->set_root(tree->New<fast::Program>());
+    Builder b(tree.get(), &rng, &env);
+    Builder::Slot slot{&tree->root()->body, 0, tree->root()};
+    GenContext ctx = MakeGenContext(b, slot, *generators, env);
+    ctx.natives = false;
+    std::vector<fast::Statement*> out;
+    ctx.out = &out;
+    if (!gen->Generate(ctx, &out) || out.empty()) {
+      no_natives_ok = false;
+      err = "KeyedIc emitted no statements with natives=false";
+      break;
+    }
+    b.InsertAll(slot, out);
+    if (!b.Collect([](fast::Node* n) {
+            return n->kind == fast::NodeKind::kNativeCallExpression;
+          }).empty()) {
+      no_natives_ok = false;
+      err = "KeyedIc emitted a native call with natives=false";
+      break;
+    }
+  }
+  checker->Check("KeyedIc: omits native calls when natives=false",
+                 no_natives_ok, err);
+
+  reg.Reset();
+  err.clear();
+  // Verify inverted min/max tunables and `cannot_throw = true`.
+  bool bounds_ok = gen != nullptr && v8_ok &&
+                   reg.Set("generators.KeyedIc.min_receivers", 5, &err) &&
+                   reg.Set("generators.KeyedIc.max_receivers", 2, &err) &&
+                   reg.Set("generators.KeyedIc.min_calls", 6, &err) &&
+                   reg.Set("generators.KeyedIc.max_calls", 2, &err) &&
+                   reg.Set("generators.KeyedIc.guard_chance", 0.0, &err);
+  for (int i = 0; i < 50 && bounds_ok; ++i) {
+    auto tree = std::make_unique<fast::Tree>();
+    tree->set_root(tree->New<fast::Program>());
+    Builder b(tree.get(), &rng, &env);
+    Builder::Slot slot{&tree->root()->body, 0, tree->root()};
+    GenContext ctx = MakeGenContext(b, slot, *generators, env);
+    ctx.cannot_throw = true;
+    std::vector<fast::Statement*> out;
+    ctx.out = &out;
+    if (!gen->Generate(ctx, &out) || out.empty()) {
+      bounds_ok = false;
+      err = "KeyedIc emitted no statements under inverted bounds";
+      break;
+    }
+    for (fast::Statement* stmt : out) {
+      if (auto* es = stmt->As<fast::ExpressionStatement>();
+          es != nullptr && es->expression->Is<fast::CallExpression>()) {
+        bounds_ok = false;
+        err = "KeyedIc emitted an unguarded call with cannot_throw=true";
+        break;
+      }
+    }
+    if (!bounds_ok) {
+      break;
+    }
+    b.InsertAll(slot, out);
+    if (!syntax->Accepts(fast::Print(tree->root()), &err)) {
+      bounds_ok = false;
+      break;
+    }
+  }
+  reg.Reset();
+  checker->Check("KeyedIc: handles inverted bounds and cannot_throw", bounds_ok,
+                 err);
+
+  // Verify reuse inside a strict function skips `arguments` and namespaces.
+  // Disable extra hook bodies to inspect only `KeyedIc` node IDs.
+  err.clear();
+  bool reuse_ok =
+      gen != nullptr && v8_ok &&
+      reg.Set("generators.KeyedIc.reuse_receiver_chance", 1.0, &err) &&
+      reg.Set("generators.KeyedIc.trap_body_chance", 0.0, &err);
+  bool saw_reused_outer = false;
+  auto seed_prog = Program::Parse(
+      "\"use strict\";\n"
+      "const outerObj = {a: 1};\n"
+      "const outerArr = [1, 2];\n"
+      "const shadowed = {b: 2};\n"
+      "function host() { let x = arguments.length; }\n",
+      Lineage{}, &err);
+  reuse_ok = reuse_ok && seed_prog != nullptr;
+  for (int i = 0; i < 100 && reuse_ok; ++i) {
+    std::unique_ptr<fast::Tree> tree = seed_prog->CopyTree();
+    Builder b(tree.get(), &rng, &env);
+    Builder::Slot target_slot{};
+    bool found_slot = false;
+    for (const Builder::Slot& slot : b.InsertionSlots()) {
+      if (slot.owner != tree->root()) {
+        target_slot = slot;
+        found_slot = true;
+        break;
+      }
+    }
+    if (!found_slot) {
+      reuse_ok = false;
+      err = "missing inner function slot";
+      break;
+    }
+    GenContext ctx = MakeGenContext(b, target_slot, *generators, env);
+    ctx.Declare("nsObj", JsType::kObject, /*is_constant=*/true,
+                /*is_namespace=*/true);
+    ctx.Declare("shadowed", JsType::kObject, /*is_constant=*/true,
+                /*is_namespace=*/true);
+    if (ctx.FindVisible("arguments") == nullptr ||
+        ctx.FindVisible("nsObj") == nullptr ||
+        ctx.FindVisible("shadowed") == nullptr) {
+      reuse_ok = false;
+      err = "expected arguments, nsObj, and shadowed in ctx.visible";
+      break;
+    }
+    std::vector<fast::Statement*> out;
+    ctx.out = &out;
+    if (!gen->Generate(ctx, &out) || out.empty()) {
+      reuse_ok = false;
+      err = "KeyedIc emitted no statements inside strict function";
+      break;
+    }
+    b.InsertAll(target_slot, out);
+    const std::string src = fast::Print(tree->root());
+    if (!syntax->Accepts(src, &err)) {
+      reuse_ok = false;
+      break;
+    }
+    if (src.find("kf0(arguments") != std::string::npos ||
+        src.find("kw0(arguments") != std::string::npos ||
+        src.find("kf0(nsObj") != std::string::npos ||
+        src.find("kw0(nsObj") != std::string::npos ||
+        src.find("kf0(shadowed") != std::string::npos ||
+        src.find("kw0(shadowed") != std::string::npos) {
+      reuse_ok = false;
+      err = "KeyedIc reused arguments, a namespace, or a shadowed variable";
+      break;
+    }
+    saw_reused_outer |= src.find("kf0(outerObj") != std::string::npos ||
+                        src.find("kf0(outerArr") != std::string::npos;
+    std::vector<fast::Node*> nodes =
+        b.Collect([](fast::Node*) { return true; });
+    std::vector<fast::Node*> seen_id(tree->id_limit(), nullptr);
+    for (fast::Node* n : nodes) {
+      if (n->id >= seen_id.size() || seen_id[n->id] != nullptr) {
+        reuse_ok = false;
+        err = StringPrintf("KeyedIc emitted duplicate AST node ID %u (%s)",
+                           static_cast<unsigned>(n->id), n->kind_name());
+        break;
+      }
+      seen_id[n->id] = n;
+    }
+  }
+  if (reuse_ok && !saw_reused_outer) {
+    reuse_ok = false;
+    err = "KeyedIc never reused outerObj or outerArr";
+  }
+  reg.Reset();
+  checker->Check(
+      "KeyedIc: reuses safe outer receivers in strict mode with unique IDs",
+      reuse_ok, err);
+}
+
 }  // namespace
 
 void RunSelectionChecks(Checker* checker, const std::string& testdata_dir,
@@ -7074,7 +9137,11 @@ void RunSelectionChecks(Checker* checker, const std::string& testdata_dir,
   CheckEs2025Closures(checker);
   CheckTurboshaftConstants(checker);
   CheckValueMutators(checker);
+  CheckRegExpPathsCoercion(checker);
   CheckBoundedCallArguments(checker);
+  CheckDefinePropertyElementKey(checker);
+  CheckSandboxComponents(checker);
+  CheckKeyedIc(checker);
 }
 
 void RunNodeKindChecks(Checker* checker) {
@@ -7170,6 +9237,64 @@ void RunPresetChecks(Checker* checker) {
           ("presets: the full dump of " + BaseName(path) + " loads again")
               .c_str(),
           loads_again, dump_error);
+      JsonValue dump_json;
+      std::string parse_err;
+      const bool parsed_dump = JsonValue::Parse(dump, &dump_json, &parse_err);
+      checker->Check(
+          ("presets: the full dump of " + BaseName(path) + " parses").c_str(),
+          parsed_dump, parse_err);
+      if (parsed_dump) {
+        const JsonValue& sel = dump_json.Get("selection");
+        const double gen_w = sel.Get("generators")
+                                 .Get("params")
+                                 .Get("weights")
+                                 .GetNumber("SandboxCorrupt", -1.0);
+        const double mut_w = sel.Get("mutators")
+                                 .Get("params")
+                                 .Get("weights")
+                                 .GetNumber("SandboxMutate", -1.0);
+        const double wasm_w = sel.Get("generators")
+                                  .Get("params")
+                                  .Get("weights")
+                                  .GetNumber("WasmModule", -1.0);
+        bool has_sbx_fuzz = false;
+        bool has_any_sbx_flag = false;
+        if (dump_json.Get("d8_args").is_array()) {
+          for (const JsonValue& f : dump_json.Get("d8_args").as_array()) {
+            if (!f.is_string()) continue;
+            std::string name(D8FlagName(f.as_string()));
+            std::replace(name.begin(), name.end(), '_', '-');
+            if (name == "--sandbox-fuzzing") has_sbx_fuzz = true;
+            if (name == "--sandbox-fuzzing" || name == "--sandbox-testing" ||
+                name == "--sandbox-trap-fuzzing" ||
+                name == "--expose-memory-corruption-api") {
+              has_any_sbx_flag = true;
+            }
+          }
+        }
+        if (BaseName(path) == "sandbox.json") {
+          const bool sbx_ok =
+              has_sbx_fuzz && dump_json.GetBool("randomize_d8_flags", false) &&
+              dump_json.GetString("d8_flag_profile", "") == "fuzzilli" &&
+              gen_w > 0.0 && mut_w > 0.0 && wasm_w == 0.0;
+          checker->Check(
+              "presets: sandbox.json enables sandbox flag and weights", sbx_ok,
+              StringPrintf("flag=%d rand=%d profile=%s gen=%.6g mut=%.6g "
+                           "wasm=%.6g",
+                           has_sbx_fuzz,
+                           dump_json.GetBool("randomize_d8_flags", false),
+                           dump_json.GetString("d8_flag_profile", "").c_str(),
+                           gen_w, mut_w, wasm_w));
+        } else {
+          checker->Check(("presets: " + BaseName(path) +
+                          " keeps sandbox flags and "
+                          "weights off")
+                             .c_str(),
+                         !has_any_sbx_flag && gen_w == 0.0 && mut_w == 0.0,
+                         StringPrintf("flag=%d gen=%.6g mut=%.6g",
+                                      has_any_sbx_flag, gen_w, mut_w));
+        }
+      }
     }
     // The flag --d8-args keeps the d8_extra_args of the preset. A d8_args
     // key in --config removes them.
