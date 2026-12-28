@@ -1649,42 +1649,6 @@ void MacroAssembler::Pextrq(Register dst, XMMRegister src, int8_t imm8) {
   }
 }
 
-void MacroAssembler::Cvtss2sd(XMMRegister dst, XMMRegister src) {
-  if (CpuFeatures::IsSupported(AVX)) {
-    CpuFeatureScope scope(this, AVX);
-    vcvtss2sd(dst, src, src);
-  } else {
-    cvtss2sd(dst, src);
-  }
-}
-
-void MacroAssembler::Cvtss2sd(XMMRegister dst, Operand src) {
-  if (CpuFeatures::IsSupported(AVX)) {
-    CpuFeatureScope scope(this, AVX);
-    vcvtss2sd(dst, dst, src);
-  } else {
-    cvtss2sd(dst, src);
-  }
-}
-
-void MacroAssembler::Cvtsd2ss(XMMRegister dst, XMMRegister src) {
-  if (CpuFeatures::IsSupported(AVX)) {
-    CpuFeatureScope scope(this, AVX);
-    vcvtsd2ss(dst, src, src);
-  } else {
-    cvtsd2ss(dst, src);
-  }
-}
-
-void MacroAssembler::Cvtsd2ss(XMMRegister dst, Operand src) {
-  if (CpuFeatures::IsSupported(AVX)) {
-    CpuFeatureScope scope(this, AVX);
-    vcvtsd2ss(dst, dst, src);
-  } else {
-    cvtsd2ss(dst, src);
-  }
-}
-
 void MacroAssembler::Cvtlsi2sd(XMMRegister dst, Register src) {
   if (CpuFeatures::IsSupported(AVX)) {
     CpuFeatureScope scope(this, AVX);
@@ -1962,8 +1926,8 @@ void MacroAssembler::Cvtpd2ph(XMMRegister dst, XMMRegister src, Register tmp) {
 
   // Adjust mantissa by -1/0/+1.
   Move(kScratchDoubleReg, static_cast<uint32_t>(1));
-  psignd(kScratchDoubleReg, src);
-  paddd(dst, kScratchDoubleReg);
+  vpsignd(kScratchDoubleReg, kScratchDoubleReg, src);
+  vpaddd(dst, dst, kScratchDoubleReg);
 
   bind(&f32tof16);
   // Convert Float32 -> Float16.
@@ -2893,11 +2857,11 @@ void MacroAssembler::Negpd(YMMRegister dst, YMMRegister src,
   DCHECK(CpuFeatures::IsSupported(AVX) && CpuFeatures::IsSupported(AVX2));
   CpuFeatureScope avx2_scope(this, AVX2);
   if (dst == src) {
-    vpcmpeqq(scratch, scratch, scratch);
+    vpcmpeqd(scratch, scratch, scratch);
     vpsllq(scratch, scratch, uint8_t{63});
     vpxor(dst, dst, scratch);
   } else {
-    vpcmpeqq(dst, dst, dst);
+    vpcmpeqd(dst, dst, dst);
     vpsllq(dst, dst, uint8_t{63});
     vpxor(dst, dst, src);
   }
