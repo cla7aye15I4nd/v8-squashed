@@ -339,6 +339,40 @@ bool SummaryHasExceptionHandler(const FrameSummary& summary) {
          HandlerTable::kNoHandlerFound;
 }
 
+bool IsImplicitAsyncRejectionHandler(const FrameSummary& summary) {
+  if (!summary.IsJavaScript()) return false;
+  DirectHandle<AbstractCode> code = summary.AsJavaScript().abstract_code();
+  if (code->kind() != CodeKind::INTERPRETED_FUNCTION) return false;
+  FunctionKind kind = summary.AsJavaScript().function()->shared()->kind();
+  if (!IsAsyncFunction(kind) && !IsModuleWithTopLevelAwait(kind)) {
+    return false;
+  }
+  HandlerTable table(code->GetBytecodeArray());
+  const int code_offset = summary.code_offset();
+  int innermost_handler = HandlerTable::kNoHandlerFound;
+  int matching_handlers = 0;
+  for (uint32_t i = 0; i < table.NumberOfRangeEntries(); ++i) {
+    if (table.GetRangeEnd(i) <= code_offset) continue;
+    if (table.GetRangeStart(i) > code_offset) break;
+    innermost_handler = static_cast<int>(i);
+    matching_handlers++;
+  }
+  if (innermost_handler == HandlerTable::kNoHandlerFound) return false;
+  HandlerTable::CatchPrediction prediction =
+      table.GetRangePrediction(static_cast<uint32_t>(innermost_handler));
+  if (prediction != HandlerTable::ASYNC_AWAIT &&
+      prediction != HandlerTable::UNCAUGHT_ASYNC_AWAIT) {
+    return false;
+  }
+  // Async functions (and TLA modules) wrap the body in 1 implicit try-catch
+  // (AsyncFunctionReject); async generators wrap the body in 2 implicit
+  // handlers (outer try-finally for GeneratorClose and inner try-catch for
+  // AsyncGeneratorReject). Any user try-finally/for-of/using inside the body
+  // adds an inner handler on top.
+  const int implicit_handlers = IsAsyncGeneratorFunction(kind) ? 2 : 1;
+  return matching_handlers <= implicit_handlers;
+}
+
 bool FrameHasExceptionHandler(JavaScriptFrame* frame) {
   FrameSummaries summaries = frame->Summarize();
   for (const FrameSummary& summary : summaries.frames) {
@@ -1596,16 +1630,10 @@ void Debug::PrepareStepOnThrow() {
   if (in_debug_scope()) return;
   if (break_disabled()) return;
 
-  ClearOneShot();
-
-  // If StepOut was requested at a non-return position, fast_forward_to_return_
-  // armed return/suspend locations in the current frame with
-  // target_frame_count_ set to the current frame's depth. Since we are about to
-  // flood the catching frame (including non-return locations), reset
-  // fast_forward_to_return_ and target the caller frame depth instead.
-  if (thread_local_.fast_forward_to_return_) {
-    thread_local_.fast_forward_to_return_ = false;
-    thread_local_.target_frame_count_--;
+  DCHECK_IMPLIES(thread_local_.fast_forward_to_return_,
+                 last_step_action() == StepOut);
+  if (!thread_local_.fast_forward_to_return_) {
+    ClearOneShot();
   }
 
   int current_frame_count = CurrentFrameCount();
@@ -1639,6 +1667,27 @@ void Debug::PrepareStepOnThrow() {
       const int summary_frame_count = current_frame_count--;
       if (!found_handler) {
         found_handler = SummaryHasExceptionHandler(summary);
+        if (found_handler && thread_local_.fast_forward_to_return_) {
+          // If StepOut is fast-forwarding to the stepped-out frame's
+          // return/suspend and the exception is caught within that frame or a
+          // callee (other than the frame's own implicit async rejection
+          // handler, whose synthetic return has no break slot), keep
+          // fast-forwarding so return/suspend breakpoints remain armed for
+          // async and Wasm callers. If a finally handler later rethrows out of
+          // the frame, Isolate::ReThrow invokes PrepareStepOnThrow again.
+          if (summary_frame_count > thread_local_.target_frame_count_ ||
+              (summary_frame_count == thread_local_.target_frame_count_ &&
+               !IsImplicitAsyncRejectionHandler(summary))) {
+            return;
+          }
+          // The exception unwinds past the stepped-out frame (or exits it via
+          // its implicit async rejection handler). Clear the return-only
+          // one-shots, exit fast-forward mode, and target the caller frame
+          // depth instead.
+          ClearOneShot();
+          thread_local_.fast_forward_to_return_ = false;
+          thread_local_.target_frame_count_--;
+        }
       }
       if (found_handler) {
         if (summary.AsJavaScript().abstract_code()->kind() ==
@@ -1659,6 +1708,14 @@ void Debug::PrepareStepOnThrow() {
         return;
       }
     }
+  }
+
+  // If no handler was found on the JS stack, the exception unwinds out of all
+  // JS frames, so clear any active fast-forward-to-return state.
+  if (thread_local_.fast_forward_to_return_) {
+    ClearOneShot();
+    thread_local_.fast_forward_to_return_ = false;
+    thread_local_.target_frame_count_--;
   }
 }
 
@@ -3818,17 +3875,25 @@ void Debug::SnapshotNativeContext(DirectHandle<NativeContext> context) {
   RegExpMatchInfo::CopyElements(isolate_, *match_info_copy, 0,
                                 *current_match_info, 0, register_count,
                                 SKIP_WRITE_BARRIER);
+  Handle<HeapObject> array_join_stack_copy(context->array_join_stack(),
+                                           isolate_);
+  if (Handle<FixedArray> stack; TryCast(array_join_stack_copy, &stack)) {
+    array_join_stack_copy = isolate_->factory()->CopyFixedArray(stack);
+  }
   native_context_snapshots_.push_back(
       {isolate_->global_handles()->Create(*context),
-       isolate_->global_handles()->Create(*match_info_copy)});
+       isolate_->global_handles()->Create(*match_info_copy),
+       isolate_->global_handles()->Create(*array_join_stack_copy)});
 }
 
 void Debug::RestoreNativeContextSnapshots() {
   for (const NativeContextSnapshot& snapshot : native_context_snapshots_) {
     snapshot.context->set_regexp_last_match_info(
         *snapshot.regexp_last_match_info);
+    snapshot.context->set_array_join_stack(*snapshot.array_join_stack);
     GlobalHandles::Destroy(snapshot.context.location());
     GlobalHandles::Destroy(snapshot.regexp_last_match_info.location());
+    GlobalHandles::Destroy(snapshot.array_join_stack.location());
   }
   native_context_snapshots_.clear();
 }
@@ -3879,16 +3944,17 @@ bool Debug::PerformSideEffectCheck(DirectHandle<JSFunction> function,
       debug_info->GetSideEffectState(isolate_);
   if (shared->HasBuiltinId()) {
     PrepareBuiltinForSideEffectCheck(isolate_, shared->builtin_id());
-    if (side_effect_state != DebugInfo::kHasSideEffects) {
-      DCHECK(!native_context_snapshots_.empty());
-      if (*native_context_snapshots_[0].context != function->native_context()) {
-        // Builtins may mutate per-context data on their own realm (currently
-        // only regexp_last_match_info). Snapshot the callee's native context on
-        // first entry so StopSideEffectCheckMode restores it alongside the
-        // entry context.
-        SnapshotNativeContext(
-            direct_handle(function->native_context(), isolate_));
-      }
+  }
+  if (side_effect_state != DebugInfo::kHasSideEffects) {
+    DCHECK(!native_context_snapshots_.empty());
+    if (*native_context_snapshots_[0].context != function->native_context()) {
+      // Builtins and JS functions (e.g. via fast ToPrimitive/ToString on
+      // arrays) may mutate per-context data on their own realm
+      // (regexp_last_match_info, array_join_stack). Snapshot the callee's
+      // native context on first entry so StopSideEffectCheckMode restores it
+      // alongside the entry context.
+      SnapshotNativeContext(
+          direct_handle(function->native_context(), isolate_));
     }
   }
   switch (side_effect_state) {
@@ -4027,16 +4093,22 @@ bool Debug::PerformSideEffectCheckForInterceptor(
     DirectHandle<InterceptorInfo> interceptor_info) {
   RCS_SCOPE(isolate_, RuntimeCallCounterId::kDebugger);
   DCHECK_EQ(isolate_->debug_execution_mode(), DebugInfo::kSideEffects);
+  DCHECK(!interceptor_info.is_null());
 
-  // Empty InterceptorInfo represents operations that do produce side effects.
-  if (!interceptor_info.is_null()) {
-    if (interceptor_info->has_no_side_effect()) return true;
-  }
+  if (interceptor_info->has_no_side_effect()) return true;
+  FailSideEffectCheckForInterceptor();
+  return false;
+}
+
+void Debug::FailSideEffectCheckForInterceptor() {
+  RCS_SCOPE(isolate_, RuntimeCallCounterId::kDebugger);
+  DCHECK_EQ(isolate_->debug_execution_mode(), DebugInfo::kSideEffects);
+
   if (v8_flags.trace_side_effect_free_debug_evaluate) {
     PrintF("[debug-evaluate] API Interceptor may cause side effect.\n");
   }
 
-  return FailSideEffectCheck();
+  FailSideEffectCheck();
 }
 
 void Debug::FailSideEffectCheckForDeferredModuleEvaluation() {

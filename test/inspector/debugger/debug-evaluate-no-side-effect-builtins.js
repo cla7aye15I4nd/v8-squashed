@@ -479,7 +479,7 @@ contextGroup.addScript(source);
     if (f === 'random') {
       await fail('Math.random();');
     } else if (f === 'sumPrecise') {
-      await success(Math[f]([0.5, -0.5]), `Math.${f}([0.5, -0.5]);`, false);
+      await fail('Math.sumPrecise([0.5, -0.5]);');
     } else {
       await success(Math[f](0.5, -0.5), `Math.${f}(0.5, -0.5);`, false);
     }
@@ -548,7 +548,7 @@ contextGroup.addScript(source);
   await fail(`/a/.compile()`);
   await success('a', `/a/.exec('abc')[0]`);
   await success(true, `/a/.test('abc')`);
-  await fail(`/a/.toString()`);
+  await success('/a/', `/a/.toString()`);
 
   // Test JSON functions.
   await success(

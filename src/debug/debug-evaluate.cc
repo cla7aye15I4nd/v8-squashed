@@ -621,6 +621,9 @@ DebugInfo::SideEffectState BuiltinGetSideEffectState(Builtin id) {
     case Builtin::kObjectIsFrozen:
     case Builtin::kObjectIsSealed:
     case Builtin::kObjectKeys:
+    case Builtin::kObjectLookupGetter:
+    case Builtin::kObjectLookupSetter:
+    case Builtin::kObjectPrototypeGetProto:
     case Builtin::kObjectPrototypeValueOf:
     case Builtin::kObjectValues:
     case Builtin::kObjectPrototypeHasOwnProperty:
@@ -667,7 +670,6 @@ DebugInfo::SideEffectState BuiltinGetSideEffectState(Builtin id) {
     case Builtin::kArrayReduceRight:
     // Trace builtins.
     case Builtin::kIsTraceCategoryEnabled:
-    case Builtin::kTrace:
     // TypedArray builtins.
     // TypedArray.from and TypedArray.of are intentionally excluded: they invoke
     // the receiver as a constructor and write elements into the returned
@@ -701,13 +703,28 @@ DebugInfo::SideEffectState BuiltinGetSideEffectState(Builtin id) {
     case Builtin::kTypedArrayPrototypeForEach:
     case Builtin::kTypedArrayPrototypeToReversed:
     case Builtin::kTypedArrayPrototypeToSorted:
+    case Builtin::kTypedArrayPrototypeToStringTag:
     case Builtin::kTypedArrayPrototypeWith:
+    case Builtin::kUint8ArrayFromBase64:
+    case Builtin::kUint8ArrayFromHex:
+    case Builtin::kUint8ArrayPrototypeToBase64:
+    case Builtin::kUint8ArrayPrototypeToHex:
     // ArrayBuffer builtins.
     case Builtin::kArrayBufferConstructor:
     case Builtin::kArrayBufferPrototypeGetByteLength:
+    case Builtin::kArrayBufferPrototypeGetDetached:
+    case Builtin::kArrayBufferPrototypeGetMaxByteLength:
+    case Builtin::kArrayBufferPrototypeGetResizable:
     case Builtin::kArrayBufferIsView:
     case Builtin::kArrayBufferPrototypeSlice:
     case Builtin::kReturnReceiver:
+    // SharedArrayBuffer builtins.
+    case Builtin::kSharedArrayBufferPrototypeGetByteLength:
+    case Builtin::kSharedArrayBufferPrototypeGetGrowable:
+    case Builtin::kSharedArrayBufferPrototypeGetMaxByteLength:
+    // Atomics builtins.
+    case Builtin::kAtomicsIsLockFree:
+    case Builtin::kAtomicsLoad:
     // DataView builtins.
     case Builtin::kDataViewConstructor:
     case Builtin::kDataViewPrototypeGetBuffer:
@@ -732,6 +749,7 @@ DebugInfo::SideEffectState BuiltinGetSideEffectState(Builtin id) {
     case Builtin::kDateConstructor:
     case Builtin::kDateNow:
     case Builtin::kDateParse:
+    case Builtin::kDateUTC:
     case Builtin::kDatePrototypeGetDate:
     case Builtin::kDatePrototypeGetDay:
     case Builtin::kDatePrototypeGetFullYear:
@@ -816,7 +834,6 @@ DebugInfo::SideEffectState BuiltinGetSideEffectState(Builtin id) {
     case Builtin::kMathSign:
     case Builtin::kMathSin:
     case Builtin::kMathSinh:
-    case Builtin::kMathSumPrecise:
     case Builtin::kMathSqrt:
     case Builtin::kMathTan:
     case Builtin::kMathTanh:
@@ -840,6 +857,7 @@ DebugInfo::SideEffectState BuiltinGetSideEffectState(Builtin id) {
     case Builtin::kBigIntAsIntN:
     case Builtin::kBigIntAsUintN:
     case Builtin::kBigIntPrototypeToString:
+    case Builtin::kBigIntPrototypeToLocaleString:
     case Builtin::kBigIntPrototypeValueOf:
     // Set builtins.
     case Builtin::kSetConstructor:
@@ -847,6 +865,9 @@ DebugInfo::SideEffectState BuiltinGetSideEffectState(Builtin id) {
     case Builtin::kSetPrototypeForEach:
     case Builtin::kSetPrototypeGetSize:
     case Builtin::kSetPrototypeHas:
+    case Builtin::kSetPrototypeIsDisjointFrom:
+    case Builtin::kSetPrototypeIsSubsetOf:
+    case Builtin::kSetPrototypeIsSupersetOf:
     case Builtin::kSetPrototypeValues:
     // WeakSet builtins.
     case Builtin::kWeakSetConstructor:
@@ -873,6 +894,7 @@ DebugInfo::SideEffectState BuiltinGetSideEffectState(Builtin id) {
     case Builtin::kStringPrototypeIndexOf:
     case Builtin::kStringPrototypeIsWellFormed:
     case Builtin::kStringPrototypeItalics:
+    case Builtin::kStringPrototypeIterator:
     case Builtin::kStringPrototypeLastIndexOf:
     case Builtin::kStringPrototypeLink:
     case Builtin::kStringPrototypeMatch:
@@ -915,15 +937,19 @@ DebugInfo::SideEffectState BuiltinGetSideEffectState(Builtin id) {
     case Builtin::kStringPrototypeTrimStart:
     case Builtin::kStringPrototypeValueOf:
     case Builtin::kStringToNumber:
+    case Builtin::kStringRaw:
     case Builtin::kStringSubstring:
     // Symbol builtins.
     case Builtin::kSymbolConstructor:
     case Builtin::kSymbolKeyFor:
+    case Builtin::kSymbolPrototypeDescriptionGetter:
     case Builtin::kSymbolPrototypeToString:
     case Builtin::kSymbolPrototypeValueOf:
     case Builtin::kSymbolPrototypeToPrimitive:
     // JSON builtins.
+    case Builtin::kJsonIsRawJson:
     case Builtin::kJsonParse:
+    case Builtin::kJsonRawJson:
     case Builtin::kJsonStringify:
     // Global function builtins.
     case Builtin::kGlobalDecodeURI:
@@ -940,23 +966,90 @@ DebugInfo::SideEffectState BuiltinGetSideEffectState(Builtin id) {
     case Builtin::kFastFunctionPrototypeBind:
     case Builtin::kFunctionPrototypeCall:
     case Builtin::kFunctionPrototypeApply:
+    case Builtin::kFunctionPrototypeHasInstance:
     case Builtin::kFunctionPrototypeLegacyArgumentsGetter:
     case Builtin::kFunctionPrototypeLegacyArgumentsSetter:
     case Builtin::kFunctionPrototypeLegacyCallerGetter:
     case Builtin::kFunctionPrototypeLegacyCallerSetter:
     // Error builtins.
     case Builtin::kErrorConstructor:
+    // CallSite builtins.
+    case Builtin::kCallSitePrototypeGetColumnNumber:
+    case Builtin::kCallSitePrototypeGetEnclosingColumnNumber:
+    case Builtin::kCallSitePrototypeGetEnclosingLineNumber:
+    case Builtin::kCallSitePrototypeGetEvalOrigin:
+    case Builtin::kCallSitePrototypeGetFileName:
+    case Builtin::kCallSitePrototypeGetFunction:
+    case Builtin::kCallSitePrototypeGetFunctionName:
+    case Builtin::kCallSitePrototypeGetLineNumber:
+    case Builtin::kCallSitePrototypeGetMethodName:
+    case Builtin::kCallSitePrototypeGetPosition:
+    case Builtin::kCallSitePrototypeGetPromiseIndex:
+    case Builtin::kCallSitePrototypeGetScriptHash:
+    case Builtin::kCallSitePrototypeGetScriptNameOrSourceURL:
+    case Builtin::kCallSitePrototypeGetThis:
+    case Builtin::kCallSitePrototypeGetTypeName:
+    case Builtin::kCallSitePrototypeIsAsync:
+    case Builtin::kCallSitePrototypeIsConstructor:
+    case Builtin::kCallSitePrototypeIsEval:
+    case Builtin::kCallSitePrototypeIsNative:
+    case Builtin::kCallSitePrototypeIsPromiseAll:
+    case Builtin::kCallSitePrototypeIsToplevel:
+    case Builtin::kCallSitePrototypeToString:
+    // Iterator builtins.
+    case Builtin::kIteratorFrom:
+    case Builtin::kIteratorPrototypeDrop:
+    case Builtin::kIteratorPrototypeEvery:
+    case Builtin::kIteratorPrototypeFilter:
+    case Builtin::kIteratorPrototypeFind:
+    case Builtin::kIteratorPrototypeFlatMap:
+    case Builtin::kIteratorPrototypeForEach:
+    case Builtin::kIteratorPrototypeGetConstructor:
+    case Builtin::kIteratorPrototypeGetToStringTag:
+    case Builtin::kIteratorPrototypeMap:
+    case Builtin::kIteratorPrototypeReduce:
+    case Builtin::kIteratorPrototypeSome:
+    case Builtin::kIteratorPrototypeTake:
+    case Builtin::kIteratorPrototypeToArray:
     // RegExp builtins.
+    case Builtin::kRegExpCapture1Getter:
+    case Builtin::kRegExpCapture2Getter:
+    case Builtin::kRegExpCapture3Getter:
+    case Builtin::kRegExpCapture4Getter:
+    case Builtin::kRegExpCapture5Getter:
+    case Builtin::kRegExpCapture6Getter:
+    case Builtin::kRegExpCapture7Getter:
+    case Builtin::kRegExpCapture8Getter:
+    case Builtin::kRegExpCapture9Getter:
     case Builtin::kRegExpConstructor:
+    case Builtin::kRegExpEscape:
+    case Builtin::kRegExpInputGetter:
+    case Builtin::kRegExpLastMatchGetter:
+    case Builtin::kRegExpLastParenGetter:
+    case Builtin::kRegExpLeftContextGetter:
+    case Builtin::kRegExpPrototypeDotAllGetter:
+    case Builtin::kRegExpPrototypeFlagsGetter:
+    case Builtin::kRegExpPrototypeGlobalGetter:
+    case Builtin::kRegExpPrototypeHasIndicesGetter:
+    case Builtin::kRegExpPrototypeIgnoreCaseGetter:
+    case Builtin::kRegExpPrototypeMultilineGetter:
+    case Builtin::kRegExpPrototypeSourceGetter:
+    case Builtin::kRegExpPrototypeStickyGetter:
+    case Builtin::kRegExpPrototypeToString:
+    case Builtin::kRegExpPrototypeUnicodeGetter:
+    case Builtin::kRegExpPrototypeUnicodeSetsGetter:
+    case Builtin::kRegExpRightContextGetter:
     // Reflect builtins.
     case Builtin::kReflectApply:
     case Builtin::kReflectConstruct:
+    case Builtin::kReflectGet:
     case Builtin::kReflectGetOwnPropertyDescriptor:
     case Builtin::kReflectGetPrototypeOf:
     case Builtin::kReflectHas:
     case Builtin::kReflectIsExtensible:
     case Builtin::kReflectOwnKeys:
     // Internal.
+    case Builtin::kEmptyFunction:
     case Builtin::kStrictPoisonPillThrower:
     case Builtin::kAllocateInYoungGeneration:
     case Builtin::kAllocateInOldGeneration:
@@ -986,6 +1079,7 @@ DebugInfo::SideEffectState BuiltinGetSideEffectState(Builtin id) {
 #ifdef V8_INTL_SUPPORT
     // Intl builtins.
     case Builtin::kIntlGetCanonicalLocales:
+    case Builtin::kIntlSupportedValuesOf:
     // Intl.Collator builtins.
     case Builtin::kCollatorConstructor:
     case Builtin::kCollatorInternalCompare:
@@ -1006,6 +1100,12 @@ DebugInfo::SideEffectState BuiltinGetSideEffectState(Builtin id) {
     case Builtin::kDisplayNamesPrototypeOf:
     case Builtin::kDisplayNamesPrototypeResolvedOptions:
     case Builtin::kDisplayNamesSupportedLocalesOf:
+    // Intl.DurationFormat builtins.
+    case Builtin::kDurationFormatConstructor:
+    case Builtin::kDurationFormatPrototypeFormat:
+    case Builtin::kDurationFormatPrototypeFormatToParts:
+    case Builtin::kDurationFormatPrototypeResolvedOptions:
+    case Builtin::kDurationFormatSupportedLocalesOf:
     // Intl.ListFormat builtins.
     case Builtin::kListFormatConstructor:
     case Builtin::kListFormatPrototypeFormat:
@@ -1040,6 +1140,8 @@ DebugInfo::SideEffectState BuiltinGetSideEffectState(Builtin id) {
     case Builtin::kNumberFormatConstructor:
     case Builtin::kNumberFormatInternalFormatNumber:
     case Builtin::kNumberFormatPrototypeFormatNumber:
+    case Builtin::kNumberFormatPrototypeFormatRange:
+    case Builtin::kNumberFormatPrototypeFormatRangeToParts:
     case Builtin::kNumberFormatPrototypeFormatToParts:
     case Builtin::kNumberFormatPrototypeResolvedOptions:
     case Builtin::kNumberFormatSupportedLocalesOf:
@@ -1047,6 +1149,7 @@ DebugInfo::SideEffectState BuiltinGetSideEffectState(Builtin id) {
     case Builtin::kPluralRulesConstructor:
     case Builtin::kPluralRulesPrototypeResolvedOptions:
     case Builtin::kPluralRulesPrototypeSelect:
+    case Builtin::kPluralRulesPrototypeSelectRange:
     case Builtin::kPluralRulesSupportedLocalesOf:
     // Intl.RelativeTimeFormat builtins.
     case Builtin::kRelativeTimeFormatConstructor:
@@ -1054,6 +1157,13 @@ DebugInfo::SideEffectState BuiltinGetSideEffectState(Builtin id) {
     case Builtin::kRelativeTimeFormatPrototypeFormatToParts:
     case Builtin::kRelativeTimeFormatPrototypeResolvedOptions:
     case Builtin::kRelativeTimeFormatSupportedLocalesOf:
+    // Intl.Segmenter builtins.
+    case Builtin::kSegmenterConstructor:
+    case Builtin::kSegmenterPrototypeResolvedOptions:
+    case Builtin::kSegmenterPrototypeSegment:
+    case Builtin::kSegmenterSupportedLocalesOf:
+    case Builtin::kSegmentsPrototypeContaining:
+    case Builtin::kSegmentsPrototypeIterator:
       return DebugInfo::kHasNoSideEffect;
 #endif  // V8_INTL_SUPPORT
 
@@ -1082,6 +1192,17 @@ DebugInfo::SideEffectState BuiltinGetSideEffectState(Builtin id) {
     case Builtin::kMapPrototypeSet:
     // WeakMap builtins.
     case Builtin::kWeakMapPrototypeSet:
+    // String builtins.
+    case Builtin::kStringIteratorPrototypeNext:
+    // Iterator builtins.
+    case Builtin::kIteratorHelperPrototypeNext:
+    case Builtin::kIteratorHelperPrototypeReturn:
+    case Builtin::kWrapForValidIteratorPrototypeNext:
+    case Builtin::kWrapForValidIteratorPrototypeReturn:
+#ifdef V8_INTL_SUPPORT
+    // Intl.Segmenter builtins.
+    case Builtin::kSegmentIteratorPrototypeNext:
+#endif  // V8_INTL_SUPPORT
     // Date builtins.
     case Builtin::kDatePrototypeSetDate:
     case Builtin::kDatePrototypeSetFullYear:
@@ -1115,17 +1236,8 @@ DebugInfo::SideEffectState BuiltinGetSideEffectState(Builtin id) {
     case Builtin::kRegExpPrototypeTest:
     case Builtin::kRegExpPrototypeExec:
     case Builtin::kRegExpPrototypeSplit:
-    case Builtin::kRegExpPrototypeFlagsGetter:
-    case Builtin::kRegExpPrototypeGlobalGetter:
-    case Builtin::kRegExpPrototypeHasIndicesGetter:
-    case Builtin::kRegExpPrototypeIgnoreCaseGetter:
     case Builtin::kRegExpPrototypeMatch:
     case Builtin::kRegExpPrototypeMatchAll:
-    case Builtin::kRegExpPrototypeMultilineGetter:
-    case Builtin::kRegExpPrototypeDotAllGetter:
-    case Builtin::kRegExpPrototypeUnicodeGetter:
-    case Builtin::kRegExpPrototypeUnicodeSetsGetter:
-    case Builtin::kRegExpPrototypeStickyGetter:
     case Builtin::kRegExpPrototypeReplace:
     case Builtin::kRegExpPrototypeSearch:
       return DebugInfo::kRequiresRuntimeChecks;

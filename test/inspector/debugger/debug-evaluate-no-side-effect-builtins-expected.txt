@@ -70,6 +70,7 @@ typed_array.reverse();: EvalError
 typed_array.set();: EvalError
 typed_array.sort();: EvalError
 Math.random();: EvalError
+Math.sumPrecise([0.5, -0.5]);: EvalError
 new Number(): Number
 new String(): String
 String.fromCodePoint(0x20):  
@@ -101,7 +102,7 @@ String.fromCharCode(0x20):
 /a/.compile(): EvalError
 /a/.exec('abc')[0]: a
 /a/.test('abc'): true
-/a/.toString(): EvalError
+/a/.toString(): /a/
 JSON.stringify(JSON.parse('{"abc":[1,2]}')): {"abc":[1,2]}
 Symbol.for("a"): EvalError
 Symbol.keyFor(symbol_for_a): a
