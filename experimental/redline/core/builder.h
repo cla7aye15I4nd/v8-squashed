@@ -102,6 +102,12 @@ struct BindingInfo {
   std::vector<JsType> parameters;
   // Property keys that the value has.
   std::vector<KnownKey> keys;
+  // A call of the function returns another function that is not a class. Then
+  // `f()(x)` is a useful call.
+  bool returns_function = false;
+  bool empty() const {
+    return parameters.empty() && keys.empty() && !returns_function;
+  }
 };
 
 // What a mutator may do at a node.
@@ -251,6 +257,12 @@ class Builder {
     // The private names of the enclosing classes, innermost first.
     std::vector<PrivateName> private_names;
     bool break_allowed() const { return in_loop || in_switch; }
+    // `super()` allowed: code of a derived constructor, arrows included.
+    // The fields of a class in the constructor have a context of their own.
+    bool super_call_allowed() const {
+      return in_constructor && has_super_class && !in_class_field &&
+             !in_static_block;
+    }
   };
   Context ContextAt(fast::Node* node);
   Context ContextAtSlot(const Slot& slot);

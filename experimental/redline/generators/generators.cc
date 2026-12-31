@@ -13,6 +13,7 @@
 #include "experimental/redline/core/tunable.h"
 #include "experimental/redline/core/weighted_selector.h"
 #include "experimental/redline/generators/api_generators.h"
+#include "experimental/redline/generators/call_generators.h"
 #include "experimental/redline/generators/codegen.h"
 #include "experimental/redline/generators/generator.h"
 #include "experimental/redline/generators/members.h"
@@ -1872,6 +1873,10 @@ GEN(Update) {
 REDLINE_TUNABLE(
     kAssignmentPlainChance, "generators.Assignment.plain_chance", 0.6, 0, 1,
     "probability of a plain = rather than a compound assignment operator");
+REDLINE_TUNABLE(kAssignmentChainChance, "generators.Assignment.chain_chance",
+                0.1, 0, 1,
+                "probability that a plain assignment also writes the value to "
+                "another variable (a = b = v)");
 REDLINE_TUNABLE(kAssignmentNumberHintChance,
                 "generators.Assignment.number_hint_chance", 0.7, 0, 1,
                 "probability that the right-hand side of a compound assignment "
@@ -1894,7 +1899,13 @@ GEN(Assignment) {
   if (op != AssignOp::kAssign && r.Chance(kAssignmentNumberHintChance())) {
     hint = JsType::kNumber;
   }
-  Statement* stmt = cg.Stmt(mk::Assign(T(ctx), target, cg.Value(hint, 0), op));
+  Expression* value = cg.Value(hint, 0);
+  if (op == AssignOp::kAssign && r.Chance(kAssignmentChainChance())) {
+    if (Identifier* other = cg.MutableVariable()) {
+      value = mk::Assign(T(ctx), other, value);
+    }
+  }
+  Statement* stmt = cg.Stmt(mk::Assign(T(ctx), target, value, op));
   if (ctx.syntax.strict && IsNamespaceMemberTarget(ctx, target)) {
     stmt = WrapInTry(ctx, {stmt});
   }
@@ -2181,8 +2192,26 @@ REDLINE_TUNABLE(kFunctionCallDeclareChance,
                 "probability that the call result is bound to a variable "
                 "rather than discarded");
 
+REDLINE_TUNABLE(kFunctionCallClassChance,
+                "generators.FunctionCall.class_chance", 0.1, 0, 1,
+                "probability of a call without new of a visible class, in a "
+                "try statement, because a class constructor throws");
+REDLINE_TUNABLE(kFunctionCallClassMaxArgs,
+                "generators.FunctionCall.class_max_args", 2, 0, 16,
+                "most arguments of a call without new of a visible class");
+
 GEN(FunctionCall) {
   Random& r = ctx.rng();
+  if (cg.HasVariable(JsType::kClass) && r.Chance(kFunctionCallClassChance())) {
+    Expression* cls = cg.Variable(JsType::kClass);
+    Expression* call = CallInForm(
+        cg, RandomCallForm(r, /*construct=*/false), cls, cg.ObjectLike(),
+        cg.Arguments(0, kFunctionCallClassMaxArgs.AsInt()));
+    for (Statement* s : cg.DeclareGuarded(call, JsType::kUnknown)) {
+      Push(out, s);
+    }
+    return true;
+  }
   Identifier* callee = cg.Variable(JsType::kFunction);
   if (callee == nullptr && r.Chance(kFunctionCallUntypedCalleeChance())) {
     callee = cg.Variable(JsType::kUnknown);
@@ -2242,9 +2271,26 @@ REDLINE_TUNABLE(kConstructReflectChance, "generators.Construct.reflect_chance",
                 0.25, 0, 1,
                 "probability of emitting Reflect.construct with a newTarget");
 
+REDLINE_TUNABLE(kConstructFunctionChance,
+                "generators.Construct.function_chance", 0.1, 0, 1,
+                "probability of new or Reflect.construct on a visible "
+                "function, in a try statement, because an arrow, a method, an "
+                "async function or a generator is not a constructor");
+
 GEN(Construct) {
   Random& r = ctx.rng();
   Tree* t = T(ctx);
+  if (cg.HasVariable(JsType::kFunction) &&
+      r.Chance(kConstructFunctionChance())) {
+    Expression* function = cg.Variable(JsType::kFunction);
+    Expression* v = CallInForm(cg, RandomCallForm(r, /*construct=*/true),
+                               function, /*receiver=*/nullptr,
+                               cg.Arguments(0, kConstructMaxArgs.AsInt()));
+    for (Statement* s : cg.DeclareGuarded(v, JsType::kObject, "o")) {
+      Push(out, s);
+    }
+    return true;
+  }
   if (r.Chance(kConstructReflectChance())) {
     static const char* const kCtors[] = {"Object", "Array",     "Error",
                                          "Map",    "Set",       "RegExp",
@@ -3504,8 +3550,12 @@ GEN(LazyDeopt) {
       target = mk::Index(t, mk::Id(t, obj_name),
                          mk::Member(t, mk::Id(t, "Symbol"), "toPrimitive"));
     }
-    Push(out, cg.Stmt(mk::Assign(
-                  t, target, mk::Function(t, "", {}, std::move(hook_body)))));
+    // The hook must run, because it requests the deoptimization.
+    Push(out,
+         cg.Stmt(mk::Assign(
+             t, target,
+             cg.HookCallable(mk::Function(t, "", {}, std::move(hook_body)),
+                             JsType::kUnknown, CodeGen::HookWork::kKeep))));
   } else {
     max_depth = r.Range(2, kLazyDeoptMaxDepth.AsInt());
   }
@@ -3769,7 +3819,11 @@ void EmitSpeciesOverride(GenContext& ctx, CodeGen& cg, Statements* out) {
                       : r.Pick({"Array", "Object", "Uint8Array"}));
       break;
     default:
-      ctor = mk::Function(t, "", {}, {mk::Return(t, mk::Array(t, {}))});
+      // A species needs IsConstructor. A bound function or a proxy is a
+      // constructor if its target is one.
+      ctor = cg.HookCallable(
+          mk::Function(t, "", {}, {mk::Return(t, mk::Array(t, {}))}),
+          CodeGen::HookResult("species"), CodeGen::HookWork::kKeep);
       break;
   }
   if (ctor == nullptr) {
@@ -3875,14 +3929,15 @@ GEN(DefineProperty) {
     GenContext nested = ctx.Nested(true, false, false, false);
     CodeGen inner(nested);
     Statements getter = {mk::Return(t, inner.Value(JsType::kUnknown, 1))};
-    descriptor.push_back(
-        mk::Prop(t, "get", mk::Function(t, "", {}, std::move(getter))));
+    descriptor.push_back(mk::Prop(
+        t, "get", cg.HookCallable(mk::Function(t, "", {}, std::move(getter)))));
     if (r.Coin()) {
       std::string_view p = ctx.builder.FreshName("v");
       Statements setter = {inner.Stmt(
           mk::Assign(t, mk::Member(t, mk::This(t), "x"), mk::Id(t, p)))};
-      descriptor.push_back(
-          mk::Prop(t, "set", mk::Function(t, "", {p}, std::move(setter))));
+      descriptor.push_back(mk::Prop(
+          t, "set",
+          cg.HookCallable(mk::Function(t, "", {p}, std::move(setter)))));
     }
   } else {
     descriptor.push_back(mk::Prop(t, "value", cg.Value(JsType::kUnknown, 1)));
@@ -3931,19 +3986,15 @@ GEN(ValueOfOverride) {
   CodeGen inner(nested);
   Expression* fn = mk::ArrowExpr(
       t, {}, inner.Value(r.Coin() ? JsType::kNumber : JsType::kUnknown, 1));
-  Expression* target = nullptr;
-  switch (r.Index(3)) {
-    case 0:
-      target = mk::Member(t, object, "valueOf");
-      break;
-    case 1:
-      target = mk::Member(t, object, "toString");
-      break;
-    default:
-      target = mk::Index(t, object,
-                         mk::Member(t, mk::Id(t, "Symbol"), "toPrimitive"));
-      break;
-  }
+  static constexpr std::string_view kHooks[] = {"valueOf", "toString",
+                                                "Symbol.toPrimitive"};
+  const std::string_view name = kHooks[r.Index(std::size(kHooks))];
+  Expression* target = cg.Property(object, name);
+  bool foreign = false;
+  fn = cg.HookCallable(fn, CodeGen::HookResult(name), CodeGen::HookWork::kAny,
+                       &foreign);
+  // The conversion throws if such a function returns an object.
+  wrap_in_try = wrap_in_try || foreign;
   Statements body;
   Statements* dest = wrap_in_try ? &body : out;
   Push(dest, cg.Stmt(mk::Assign(t, target, fn)));
@@ -5362,33 +5413,38 @@ GEN(GeneratorIterate) {
                      mk::Object(t, {mk::Prop(t, "done", mk::Bool(t, true))}))),
       };
       std::vector<Node*> iter_methods = {
-          mk::Method(t, "next", mk::Function(t, "", {}, std::move(next_body))),
-          mk::Method(
-              t, "return",
+          cg.HookProperty("next", mk::Function(t, "", {}, std::move(next_body)),
+                          CodeGen::HookResult("next"),
+                          CodeGen::HookWork::kKeep),
+          cg.HookProperty(
+              "return",
               mk::Function(
                   t, "", {},
                   {mk::Return(
                       t, mk::Object(
-                             t, {mk::Prop(t, "done", mk::Bool(t, true))}))})),
+                             t, {mk::Prop(t, "done", mk::Bool(t, true))}))}),
+              CodeGen::HookResult("return"), CodeGen::HookWork::kKeep),
       };
       if (r.Coin()) {
-        iter_methods.push_back(mk::Method(
-            t, "throw",
+        iter_methods.push_back(cg.HookProperty(
+            "throw",
             mk::Function(
                 t, "", {err_p},
                 {mk::Return(
-                    t, mk::Object(
-                           t, {mk::Prop(t, "value", mk::Id(t, err_p)),
-                               mk::Prop(t, "done", mk::Bool(t, false))}))})));
+                    t,
+                    mk::Object(t, {mk::Prop(t, "value", mk::Id(t, err_p)),
+                                   mk::Prop(t, "done", mk::Bool(t, false))}))}),
+            CodeGen::HookResult("throw"), CodeGen::HookWork::kKeep));
       }
       FunctionExpression* sym_iter =
           mk::Function(t, "", {},
                        {mk::Let(t, cnt, mk::Num(t, 2)),
                         mk::Return(t, mk::Object(t, std::move(iter_methods)))});
-      Property* prop = mk::Prop(
-          t, mk::Member(t, mk::Id(t, "Symbol"), "iterator"), sym_iter, true);
-      prop->method = true;
-      sync_iterable = mk::Object(t, {prop});
+      sync_iterable = mk::Object(
+          t, {cg.HookProperty(mk::Member(t, mk::Id(t, "Symbol"), "iterator"),
+                              /*computed=*/true, sym_iter,
+                              CodeGen::HookResult("iterator"),
+                              CodeGen::HookWork::kKeep)});
     }
     Statement* del_stmt =
         inner.Stmt(mk::Yield(t, sync_iterable, /*delegate=*/true));
@@ -8111,6 +8167,10 @@ std::unique_ptr<GeneratorSet> GeneratorSet::CreateDefault() {
     add(g.name, g.description, g.weight, g.requirements, g.fn);
   }
   for (const ShapesGenerator& g : TemplateGenerators()) {
+    add(g.name, g.description, g.weight, g.requirements, g.fn);
+  }
+  // Calls with late or unusual targets (call_generators.h).
+  for (const ShapesGenerator& g : CallGenerators()) {
     add(g.name, g.description, g.weight, g.requirements, g.fn);
   }
   add("DynamicImport",

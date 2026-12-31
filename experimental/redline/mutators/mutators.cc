@@ -89,6 +89,9 @@ bool Compatible(const Requirements& req, const Builder::Context& ctx) {
   if (req.needs_arguments && !ctx.has_arguments) {
     return false;
   }
+  if (req.needs_super_call && !ctx.super_call_allowed()) {
+    return false;
+  }
   if (req.needs_super && !ctx.in_method) {
     return false;
   }
@@ -2204,8 +2207,9 @@ class PropertyAccessorMutator final : public Mutator {
           int n_stmts = static_cast<int>(r.Range(0, max_stmts));
           std::vector<Statement*> g_body = CodeGen(g_ctx).Body(g_ctx, n_stmts);
           g_body.push_back(mk::Return(t, e->right));
-          desc_props.push_back(
-              mk::Method(t, "get", mk::Function(t, "", {}, std::move(g_body))));
+          desc_props.push_back(CodeGen(gen).HookProperty(
+              "get", mk::Function(t, "", {}, std::move(g_body)),
+              JsType::kUnknown, CodeGen::HookWork::kKeep));
         }
         if (has_set) {
           std::string_view param = b.FreshName("v");
@@ -2216,8 +2220,9 @@ class PropertyAccessorMutator final : public Mutator {
           if (!has_get) {
             s_body.push_back(mk::ExprStmt(t, e->right));
           }
-          desc_props.push_back(mk::Method(
-              t, "set", mk::Function(t, "", {param}, std::move(s_body))));
+          desc_props.push_back(CodeGen(gen).HookProperty(
+              "set", mk::Function(t, "", {param}, std::move(s_body)),
+              JsType::kUnknown, CodeGen::HookWork::kKeep));
         }
         desc_props.push_back(mk::Prop(t, "configurable", mk::Bool(t, true)));
         desc_props.push_back(mk::Prop(t, "enumerable", mk::Bool(t, r.Coin())));
